@@ -20,6 +20,9 @@ else
 	exit 1
 fi
 
+# shellcheck source=nfs-foresight/build.sh
+source "${SOURCE_DIR}/nfs-foresight/build.sh"
+
 generate_rpm_package()
 {
 	rpm_dir=$1
@@ -76,6 +79,9 @@ generate_rpm_package()
 		mkdir -p ${rpm_libs_dir}
 		cp -avfH ${libs_dir}/* ${rpm_libs_dir}
 	fi
+
+	# nfs-foresight gate, plus the payload when it was built.
+	stage_foresight "${STG_DIR}/${rpm_dir}/tmp${rpm_buildroot_dir}/${rpm_pkg_dir}" "$rpm_dir"
 
 	# Create the archive for the package.
 	tar -cvzf ${STG_DIR}/${rpm_pkg_dir}.tar.gz -C ${STG_DIR}/${rpm_dir}/tmp root
@@ -172,6 +178,9 @@ cmake -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
 make
 popd
 
+# Build the optional nfs-foresight payload for either packaging branch.
+build_foresight
+
 if [ "$BUILD_MACHINE" != "azurelinux" ]; then
 	#########################
 	# Generate .deb package #
@@ -243,6 +252,9 @@ if [ "$BUILD_MACHINE" != "azurelinux" ]; then
 	cp -avfH  "${ld_linux_path}" "${ld_linux}"
 
 	patchelf --set-interpreter ${opt_dir}/libs/${ld_linux_name} ${aznfsclient}
+
+	# nfs-foresight gate, plus the payload when it was built.
+	stage_foresight "${STG_DIR}/deb/${pkg_dir}"
 
 	# Create the deb package.
 	dpkg-deb -Zgzip --root-owner-group --build $STG_DIR/deb/$pkg_dir

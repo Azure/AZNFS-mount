@@ -52,6 +52,7 @@ OPT_LIBS
 %endif
 /opt/microsoft/aznfs/sample-turbo-config.yaml
 /sbin/aznfsclient
+/usr/lib/nfs-foresight
 
 %pre
 init="$(ps -q 1 -o comm=)"
@@ -400,6 +401,11 @@ if [ "DISTRO" != "suse" -a ! -f /etc/centos-release ]; then
 	echo
 fi
 
+%posttrans
+# nfs-foresight: pick the variant for this host after the old package's files are erased.
+# Never enables or starts it; always exits 0.
+/usr/lib/nfs-foresight/foresight-gate.sh install
+
 %preun
 # In case of purge/remove.
 RED="\e[2;31m"
@@ -439,6 +445,9 @@ if [ $1 == 0 ]; then
 
 	echo "Stopped aznfswatchdog service"
 
+	# nfs-foresight: stop, disable and unlink it.
+	/usr/lib/nfs-foresight/foresight-gate.sh remove
+
 	# %files: These files are deleted during uninstallation after %preun and before %postun
 	if [ -f /opt/microsoft/aznfs/data/sample-turbo-config.yaml ]; then
 		chattr -f -i /opt/microsoft/aznfs/data/sample-turbo-config.yaml
@@ -459,4 +468,6 @@ if [ $1 == 0 ]; then
 	rm -rf /etc/stunnel/microsoft
 	rm -rf /run/aznfs
 	rm -rf /var/log/aznfs
+	# nfs-foresight: keep the config only if a standalone install still uses it.
+	[ -e /usr/sbin/nfs-foresight ] || rm -rf /etc/nfs-foresight
 fi
