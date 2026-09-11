@@ -52,6 +52,7 @@ OPT_LIBS
 %endif
 /opt/microsoft/aznfs/sample-turbo-config.yaml
 /sbin/aznfsclient
+/usr/libexec/nfs-foresight
 
 %pre
 init="$(ps -q 1 -o comm=)"
@@ -339,6 +340,10 @@ if [ "DISTRO" != "suse" -a ! -f /etc/centos-release ]; then
 	echo
 fi
 
+%posttrans
+# Install the optional launcher after the old package's files are erased.
+/usr/libexec/nfs-foresight/foresight-gate.sh install
+
 %preun
 # In case of purge/remove.
 RED="\e[2;31m"
@@ -369,6 +374,9 @@ if [ $1 == 0 ]; then
 		fi
 	fi
 
+	# Abort before stopping the watchdogs if Foresight cannot be removed.
+	/usr/libexec/nfs-foresight/foresight-gate.sh remove || exit 1
+
 	# Stop aznfswatchdog in case of removing the package.
 	systemctl stop aznfswatchdog
 	systemctl disable aznfswatchdog
@@ -398,4 +406,16 @@ if [ $1 == 0 ]; then
 	rm -rf /etc/stunnel/microsoft
 	rm -rf /run/aznfs
 	rm -rf /var/log/aznfs
+elif [ ! -e /usr/libexec/nfs-foresight/foresight-gate.sh ]; then
+	# Downgrade to a package without the gate. Only remove the launcher and unit we installed.
+	service=nfs-foresight.service
+	unit=/lib/systemd/system/$service
+	if [ "$(readlink /usr/sbin/nfs-foresight)" = /usr/libexec/nfs-foresight/foresight-gate.sh ] &&
+	   [ ! -L "$unit" ] && grep -qxF '# Installed by the aznfs package' "$unit" &&
+	   [ ! -e "/etc/systemd/system/$service" ] && [ ! -L "/etc/systemd/system/$service" ] &&
+	   [ ! -e "/run/systemd/system/$service" ] && [ ! -L "/run/systemd/system/$service" ]; then
+		systemctl disable --now "$service" &&
+			rm -f /usr/sbin/nfs-foresight "$unit" &&
+			systemctl daemon-reload || echo "WARNING: nfs-foresight cleanup failed" >&2
+	fi
 fi

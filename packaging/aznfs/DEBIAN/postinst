@@ -90,3 +90,6 @@ else
         # Clean up the update in progress flag file.
         rm -f "$FLAG_FILE"
 fi
+
+# Install the optional launcher on every upgrade, including watchdog auto-updates.
+/usr/libexec/nfs-foresight/foresight-gate.sh install || true
