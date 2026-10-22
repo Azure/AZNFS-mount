@@ -937,8 +937,8 @@ if [[ "$MOUNT_OPTIONS" == *"notls"* ]]; then
             fi
 
             # Extract pid file path from mountmap (field 5 in new 8-field format, field 4 in old 7-field format).
-            local _mm_line=$(grep -m1 "stunnel_$storageaccount_ip.pid" $MOUNTMAPv4)
-            local _mm_fields=$(echo "$_mm_line" | awk -F';' '{print NF}')
+            _mm_line=$(grep -m1 "stunnel_$storageaccount_ip.pid" $MOUNTMAPv4)
+            _mm_fields=$(echo "$_mm_line" | awk -F';' '{print NF}')
             if [ "$_mm_fields" -ge 8 ]; then
                 stunnel_pid_file=$(echo "$_mm_line" | cut -d ';' -f5)
             else

@@ -10,51 +10,45 @@ set -e
 
 FLAG_FILE="/tmp/.update_in_progress_from_watchdog.flag"
 CONFIG_FILE="/opt/microsoft/aznfs/data/config"
-AUTO_UPDATE_AZNFS="false"
 
-parse_user_config()
+# Never prompt or change an existing value; add a default only when unset or empty.
+init_auto_update_config()
 {
     if [ ! -f "$CONFIG_FILE" ]; then
-        echo "[BUG] $CONFIG_FILE not found, proceeding with default values..."
-        return
+        {
+            echo "# Uncomment to log NFSv4 (incl. stunnel) to files in this directory (rotated via logrotate) instead of syslog."
+            echo "#AZNFS_LOGDIR=/var/log/aznfs"
+            echo "# Size at which those log files are rotated (7 copies kept), a number followed by k, M or G."
+            echo "#AZNFS_LOGROTATE_SIZE=20M"
+        } > "$CONFIG_FILE"
+        chmod 0644 "$CONFIG_FILE"
     fi
 
-    # Read the value of AUTO_UPDATE_AZNFS from the configuration file and convert to lowercase for easy comparison later.
-    AUTO_UPDATE_AZNFS=$(egrep -o '^AUTO_UPDATE_AZNFS[[:space:]]*=[[:space:]]*[^[:space:]]*' "$CONFIG_FILE" | tr -d '[:blank:]' | cut -d '=' -f2)
-    AUTO_UPDATE_AZNFS=${AUTO_UPDATE_AZNFS,,}
-}
+    # Drop an empty assignment, else it lingers next to the default added below and a later edit makes a duplicate.
+    sed -i '/^AUTO_UPDATE_AZNFS[[:space:]]*=[[:space:]]*$/d' "$CONFIG_FILE" || echo "[WARNING] Failed to remove empty AUTO_UPDATE_AZNFS from $CONFIG_FILE"
 
-user_consent_for_auto_update()
-{
-    parse_user_config
+    # Same parsing as aznfs_install.sh, so both agree on what is configured.
+    local value
+    value=$(grep -Eo '^AUTO_UPDATE_AZNFS[[:space:]]*=[[:space:]]*[^[:space:]]+' "$CONFIG_FILE" | tr -d '[:blank:]' | cut -d '=' -f2)
+    value=${value,,}
 
-    if [ "$AUTO_UPDATE_AZNFS" == "true" ]; then
-        return
+    if [ -z "$value" ]; then
+        # Legacy behaviour: non-interactive install opts in to auto-update.
+        value="false"
+        if [ "$AZNFS_NONINTERACTIVE_INSTALL" == "1" ] || [ "$DEBIAN_FRONTEND" == "noninteractive" ]; then
+            value="true"
+        fi
+
+        # Make sure we append on a new line.
+        if [ -s "$CONFIG_FILE" ] && [ -n "$(tail -c1 "$CONFIG_FILE")" ]; then
+            echo >> "$CONFIG_FILE"
+        fi
+        echo "AUTO_UPDATE_AZNFS=$value" >> "$CONFIG_FILE"
     fi
 
-    sed -i '/AUTO_UPDATE_AZNFS/d' "$CONFIG_FILE"
-
-    if [ "$DEBIAN_FRONTEND" == "noninteractive" ] || [ "$AZNFS_NONINTERACTIVE_INSTALL" == "1" ]; then
-        echo "AUTO_UPDATE_AZNFS=true" >> "$CONFIG_FILE"
-        return
-    fi
-
-    title="Enable auto update for AZNFS mount helper"
-    auto_update_prompt=$(cat << EOF
-    Stay up-to-date with the latest features, improvements, and security patches!
-
-    AUTO-UPDATE WILL JUST UPDATE THE MOUNT HELPER BINARY AND WILL NOT CAUSE ANY DISRUPTION TO MOUNTED SHARES.
-
-    We recommend enabling automatic updates for the best/seamless AZNFS experience.
-
-    You can turn off auto-update at any time from /opt/microsoft/aznfs/data/config.
-EOF
-)
-
-    if whiptail --title "$title" --yesno "$auto_update_prompt" 0 0; then
-        echo "AUTO_UPDATE_AZNFS=true" >> "$CONFIG_FILE"
-    else
-        echo "AUTO_UPDATE_AZNFS=false" >> "$CONFIG_FILE"
+    if [ "$value" == "false" ]; then
+        echo "AZNFS auto-update is disabled. To stay up-to-date with the latest features, improvements and security patches,"
+        echo "set AUTO_UPDATE_AZNFS=true in $CONFIG_FILE."
     fi
 }
 
@@ -105,38 +99,30 @@ if [ -f /opt/microsoft/aznfs/sample-turbo-config.yaml ]; then
         chattr -f +i /opt/microsoft/aznfs/data/sample-turbo-config.yaml
 fi
 
-# Check if the config file exists; if not, create it.
-if [ ! -f "$CONFIG_FILE" ]; then
-        # Create the config file and set default AUTO_UPDATE_AZNFS=false inside it.
-        echo "AUTO_UPDATE_AZNFS=false" > "$CONFIG_FILE"
-        echo "# Uncomment to log NFSv4 (incl. stunnel) to files in this directory (rotated via logrotate) instead of syslog." >> "$CONFIG_FILE"
-        echo "#AZNFS_LOGDIR=/var/log/aznfs" >> "$CONFIG_FILE"
-        echo "# Size at which those log files are rotated (7 copies kept), a number followed by k, M or G." >> "$CONFIG_FILE"
-        echo "#AZNFS_LOGROTATE_SIZE=20M" >> "$CONFIG_FILE"
+# Add AUTO_UPDATE_AZNFS to the config file if missing, preserving any existing value.
+init_auto_update_config
 
-        # Set the permissions for the config file.
-        chmod 0644 "$CONFIG_FILE"
+# A valid flag means aznfswatchdog runs this update (aznfs_install.sh), restarting it would kill the package manager.
+auto_update=0
+if [ -f "$FLAG_FILE" ]; then
+    # /tmp is world-writable, only trust a flag that root (aznfs_install.sh) created.
+    if [ ! -L "$FLAG_FILE" ] && [ -O "$FLAG_FILE" ] && pgrep -x aznfswatchdog | grep -qxF -f "$FLAG_FILE"; then
+        auto_update=1
+    else
+        echo "Removing stale flag file $FLAG_FILE"
+    fi
+    rm -f "$FLAG_FILE"
 fi
 
-#
-# If it's an auto update triggered by aznfswatchdog, don't restart watchdog.
-# Additionally, ask user about auto update configuration.
-#
-if [ ! -f "$FLAG_FILE" ]; then
-        user_consent_for_auto_update
+# Wanted by watchdog service.
+systemctl enable nfs-client.target || echo "[WARNING] Failed to enable nfs-client.target"
+systemctl daemon-reload || echo "[WARNING] systemctl daemon-reload failed"
 
-        # Wanted by watchdog service
-        systemctl enable nfs-client.target
-
-        # Start the watchdog service for NFSv3
-        systemctl daemon-reload
-        systemctl enable aznfswatchdog
-        systemctl start aznfswatchdog
-
-        # Start the watchdog service for NFSv4
-        systemctl enable aznfswatchdogv4
-        systemctl start aznfswatchdogv4
-else
-        # Clean up the update in progress flag file.
-        rm -f "$FLAG_FILE"
+# Enable one at a time, one masked unit must not prevent enabling the other.
+for svc in aznfswatchdog aznfswatchdogv4; do
+    systemctl enable $svc || echo "[WARNING] Failed to enable $svc"
+done
+systemctl restart aznfswatchdogv4 || echo "[WARNING] Failed to restart aznfswatchdogv4"
+if [ $auto_update -eq 0 ]; then
+    systemctl restart aznfswatchdog || echo "[WARNING] Failed to restart aznfswatchdog"
 fi

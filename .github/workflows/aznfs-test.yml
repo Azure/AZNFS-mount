@@ -46,6 +46,10 @@ jobs:
             "/scripts/aznfs_install.sh"
             "/testing/testscript.sh"
             "/testing/test_stunnel_syslog.sh"
+            "/packaging/aznfs/DEBIAN/preinst"
+            "/packaging/aznfs/DEBIAN/postinst"
+            "/packaging/aznfs/DEBIAN/prerm"
+            "/packaging/aznfs/DEBIAN/postrm"
           )
 
           # To track whether any file has errors.
