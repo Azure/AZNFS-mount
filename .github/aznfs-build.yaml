@@ -13,12 +13,10 @@ parameters:
     - Debug
 
 # Do not trigger this pipeline automatically
-trigger:
-  - none
+trigger: none
 
 # Do not trigger this pipeline by pull requests
-pr:
-  - none
+pr: none
 
 # The ADO variable group that keeps the code sign secrets
 variables:
@@ -547,6 +545,7 @@ stages:
               scriptType: bash
               scriptLocation: inlineScript
               inlineScript: |
+                  set -e
                   # pmc --base-url "https://pmc-ingest.trafficmanager.net/api/v4" repo list --limit 1
 
                   aznfsids=`pmc --base-url "https://pmc-ingest.trafficmanager.net/api/v4" package rpm list --name aznfs`
