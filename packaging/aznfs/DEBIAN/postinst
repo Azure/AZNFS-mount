@@ -140,3 +140,7 @@ else
         # Clean up the update in progress flag file.
         rm -f "$FLAG_FILE"
 fi
+
+# nfs-foresight: pick the variant for this host on every install and upgrade,
+# including watchdog auto-updates. Never enables or starts it; always exits 0.
+/usr/lib/nfs-foresight/foresight-gate.sh install || true

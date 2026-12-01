@@ -17,4 +17,8 @@ if [ "$1" == 'remove' -o "$1" == 'purge' ]; then
 	rm -rf /etc/stunnel/microsoft
 	rm -rf /run/aznfs
 	rm -rf /var/log/aznfs
+
+	# nfs-foresight: prerm already removed our link and unit; keep the config
+	# only if a standalone nfs-foresight install still uses it.
+	[ -e /usr/sbin/nfs-foresight ] || rm -rf /etc/nfs-foresight
 fi
