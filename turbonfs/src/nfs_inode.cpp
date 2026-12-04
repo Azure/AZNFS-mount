@@ -330,7 +330,8 @@ bool nfs_inode::in_ra_window(uint64_t offset, uint64_t length) const
  */
 struct nfs_inode *nfs_inode::lookup(const char *filename,
                                     int *failure_status,
-                                    fuse_req_t req)
+                                    fuse_req_t req,
+                                    const auth_unix_credential_snapshot *credentials)
 {
     // Must be called only for a directory inode.
     assert(is_dir());
@@ -364,7 +365,8 @@ struct nfs_inode *nfs_inode::lookup(const char *filename,
 
     if (child_ino == 0) {
        const int status =
-           client->lookup_sync(get_fuse_ino(), filename, child_ino, req);
+           client->lookup_sync(get_fuse_ino(), filename, child_ino, req,
+                                credentials);
        if (status != 0) {
            AZLogDebug("{}/{}, sync LOOKUP failed with error {}!",
                       get_fuse_ino(), filename, status);
@@ -1029,6 +1031,7 @@ int nfs_inode::copy_to_cache(const struct fuse_bufvec* bufv,
          */
         mb->set_locked();
 
+try_copy:
         if (!bc.maps_full_membuf() && mb->is_dirty() &&
             !(mb->get_write_credentials() == credentials)) {
             *flush_required = true;
@@ -1048,7 +1051,6 @@ int nfs_inode::copy_to_cache(const struct fuse_bufvec* bufv,
          * TODO: We need to handle the case where application writes on
          *       the file range in commit_pending state.
          */
-try_copy:
         if ((bc.maps_full_membuf() || mb->is_uptodate()) &&
             !mb->is_commit_pending()) {
 
@@ -1804,10 +1806,11 @@ bool nfs_inode::release(fuse_req_t req)
     AZLogDebug("[{}] Deleting silly renamed file, {}/{}, req: {}",
                ino, parent_ino, silly_renamed_name, fmt::ptr(req));
 
+    const auth_unix_credential_snapshot credentials = silly_rename_credentials;
+    silly_rename_credentials.clear();
     client->unlink(req, parent_ino,
                    silly_renamed_name.c_str(), true /* for_silly_rename */,
-                   &silly_rename_credentials);
-    silly_rename_credentials.clear();
+                   &credentials);
 
     /*
      * Either flush() would have called the fuse callback, or unlink() would

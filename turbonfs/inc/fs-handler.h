@@ -867,6 +867,16 @@ static void aznfsc_ll_write_buf(fuse_req_t req,
                fmt::ptr(req), ino, fmt::ptr(bufv), off, length, fmt::ptr(fi),
                fi->writepage ? 1 : 0, fi->flush ? 1 : 0);
 
+#ifndef ENABLE_NO_FUSE
+    if (fi->writepage) {
+        AZLogError("Rejecting delayed kernel write for ino={}: caller "
+                   "credentials are invalid and writeback_cache is disabled",
+                   ino);
+        FUSE_REPLY_ERR(req, EIO);
+        return;
+    }
+#endif
+
     /*
      * Sanity assert. 1MiB is the max write size fuse will ever issue.
      * If fuse sends more we'd like to know.

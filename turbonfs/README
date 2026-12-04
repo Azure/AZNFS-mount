@@ -35,3 +35,17 @@ If you don't want debug logs but still want to run in the foreground, use -f
 
 else, if you want to run in the background, use
 #./aznfsclient --config-file=path/to/your/config.yaml  /mnt/your/path
+
+Kernel writeback caching
+=======================
+Kernel writeback caching is disabled, including when requested with
+-o writeback_cache, because delayed FUSE writes do not carry valid caller
+credentials. Turbo's own buffered write cache remains enabled and retains the
+originating writer's uid, gid, and supplementary groups for backend writes.
+Retries and continuation RPCs reuse that credential snapshot rather than
+querying the originating process again.
+cache.data.kernel.enable still controls the kernel data cache for reads.
+Any delayed kernel write received despite this policy is rejected with EIO
+rather than sent to the server with an invalid identity.
+Explicit timestamp updates are sent to the server, including immediately
+after a write; the former kernel-writeback mtime suppression is not used.

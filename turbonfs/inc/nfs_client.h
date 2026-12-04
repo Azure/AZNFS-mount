@@ -456,7 +456,8 @@ public:
     void getattr(
         fuse_req_t req,
         fuse_ino_t ino,
-        struct fuse_file_info* file);
+        struct fuse_file_info* file,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Issue a sync GETATTR RPC call to filehandle 'fh' and save the received
@@ -467,26 +468,30 @@ public:
                       fuse_ino_t ino,
                       struct fattr3& attr);
 
-    void statfs(fuse_req_t req, fuse_ino_t ino);
+    void statfs(fuse_req_t req, fuse_ino_t ino,
+                const auth_unix_credential_snapshot *credentials = nullptr);
 
     void create(
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
         mode_t mode,
-        struct fuse_file_info* file);
+        struct fuse_file_info* file,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void mknod(
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
-        mode_t mode);
+        mode_t mode,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void mkdir(
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
-        mode_t mode);
+        mode_t mode,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Try to perform silly rename of the given file (parent_ino/name) and
@@ -540,13 +545,15 @@ public:
     void rmdir(
         fuse_req_t req,
         fuse_ino_t parent_ino,
-        const char* name);
+        const char* name,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void symlink(
         fuse_req_t req,
         const char *link,
         fuse_ino_t parent_ino,
-        const char *name);
+        const char *name,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * silly_rename must be passed as true if this is a silly rename and not
@@ -568,23 +575,27 @@ public:
         bool silly_rename = false,
         fuse_ino_t silly_rename_ino = 0,
         fuse_ino_t oldparent_ino = 0,
-        const char *old_name = nullptr);
+        const char *old_name = nullptr,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void readlink(
         fuse_req_t req,
-        fuse_ino_t ino);
+        fuse_ino_t ino,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void setattr(
         fuse_req_t req,
         fuse_ino_t ino,
         const struct stat* attr,
         int to_set,
-        struct fuse_file_info* file);
+        struct fuse_file_info* file,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void lookup(
         fuse_req_t req,
         fuse_ino_t parent_ino,
-        const char* name);
+        const char* name,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Sync version of lookup().
@@ -598,12 +609,14 @@ public:
         fuse_ino_t parent_ino,
         const char *name,
         fuse_ino_t& child_ino,
-        fuse_req_t req = nullptr);
+        fuse_req_t req = nullptr,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void access(
         fuse_req_t req,
         fuse_ino_t ino,
-        int mask);
+        int mask,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void write(
         fuse_req_t req,

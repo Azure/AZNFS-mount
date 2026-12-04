@@ -251,10 +251,11 @@ const std::string rpc_task::fuse_opcode_to_string(fuse_opcode opcode)
 
 void rpc_task::init_lookup(fuse_req *request,
                            const char *name,
-                           fuse_ino_t parent_ino)
+                           fuse_ino_t parent_ino,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_LOOKUP);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->lookup_task.set_file_name(name);
     rpc_api->lookup_task.set_parent_ino(parent_ino);
     rpc_api->lookup_task.set_fuse_file(nullptr);
@@ -276,7 +277,8 @@ void rpc_task::do_proxy_lookup() const
 
     proxy_task->init_lookup(get_fuse_req(),
                             rpc_api->get_file_name(),
-                            rpc_api->get_parent_ino());
+                            rpc_api->get_parent_ino(),
+                            &rpc_api->caller_credentials);
 
     /*
      * Proxy lookup task has additional fields that need to be set
@@ -305,10 +307,11 @@ void rpc_task::do_proxy_lookup() const
 
 void rpc_task::init_access(fuse_req *request,
                            fuse_ino_t ino,
-                           int mask)
+                           int mask,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_ACCESS);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->access_task.set_ino(ino);
     rpc_api->access_task.set_mask(mask);
 
@@ -366,10 +369,11 @@ void rpc_task::init_write_be(fuse_ino_t ino)
 }
 
 void rpc_task::init_getattr(fuse_req *request,
-                            fuse_ino_t ino)
+                            fuse_ino_t ino,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_GETATTR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->getattr_task.set_ino(ino);
 
     fh_hash = get_client()->get_nfs_inode_from_ino(ino)->get_crc();
@@ -400,17 +404,19 @@ void rpc_task::do_proxy_getattr() const
         get_client()->get_rpc_task_helper()->alloc_rpc_task_reserved(FUSE_GETATTR);
 
     proxy_task->init_getattr(get_fuse_req(),
-                             rpc_api->get_ino());
+                             rpc_api->get_ino(),
+                             &rpc_api->caller_credentials);
     proxy_task->set_proxy_op_type(get_op_type());
 
     proxy_task->run_getattr();
 }
 
 void rpc_task::init_statfs(fuse_req *request,
-                           fuse_ino_t ino)
+                           fuse_ino_t ino,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_STATFS);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->statfs_task.set_ino(ino);
 
     fh_hash = get_client()->get_nfs_inode_from_ino(ino)->get_crc();
@@ -420,10 +426,11 @@ void rpc_task::init_create_file(fuse_req *request,
                                 fuse_ino_t parent_ino,
                                 const char *name,
                                 mode_t mode,
-                                struct fuse_file_info *file)
+                                struct fuse_file_info *file,
+                                const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_CREATE);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -444,10 +451,11 @@ void rpc_task::init_create_file(fuse_req *request,
 void rpc_task::init_mknod(fuse_req *request,
                           fuse_ino_t parent_ino,
                           const char *name,
-                          mode_t mode)
+                          mode_t mode,
+                          const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_MKNOD);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -466,10 +474,11 @@ void rpc_task::init_mknod(fuse_req *request,
 void rpc_task::init_mkdir(fuse_req *request,
                           fuse_ino_t parent_ino,
                           const char *name,
-                          mode_t mode)
+                          mode_t mode,
+                          const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_MKDIR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -488,10 +497,11 @@ void rpc_task::init_mkdir(fuse_req *request,
 void rpc_task::init_unlink(fuse_req *request,
                            fuse_ino_t parent_ino,
                            const char *name,
-                           bool for_silly_rename)
+                           bool for_silly_rename,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_UNLINK);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->unlink_task.set_parent_ino(parent_ino);
     rpc_api->unlink_task.set_file_name(name);
     rpc_api->unlink_task.set_for_silly_rename(for_silly_rename);
@@ -501,10 +511,11 @@ void rpc_task::init_unlink(fuse_req *request,
 
 void rpc_task::init_rmdir(fuse_req *request,
                           fuse_ino_t parent_ino,
-                          const char *name)
+                          const char *name,
+                          const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_RMDIR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->rmdir_task.set_parent_ino(parent_ino);
     rpc_api->rmdir_task.set_dir_name(name);
 
@@ -514,10 +525,11 @@ void rpc_task::init_rmdir(fuse_req *request,
 void rpc_task::init_symlink(fuse_req *request,
                             const char *link,
                             fuse_ino_t parent_ino,
-                            const char *name)
+                            const char *name,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_SYMLINK);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -545,7 +557,8 @@ void rpc_task::init_rename(fuse_req *request,
                            bool silly_rename,
                            fuse_ino_t silly_rename_ino,
                            fuse_ino_t oldparent_ino,
-                           const char *old_name)
+                           const char *old_name,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_RENAME);
 
@@ -556,7 +569,7 @@ void rpc_task::init_rename(fuse_req *request,
     assert(silly_rename == (silly_rename_ino != 0));
     assert(!silly_rename || (parent_ino == newparent_ino));
 
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->rename_task.set_parent_ino(parent_ino);
     rpc_api->rename_task.set_name(name);
     rpc_api->rename_task.set_newparent_ino(newparent_ino);
@@ -576,10 +589,11 @@ void rpc_task::init_rename(fuse_req *request,
 }
 
 void rpc_task::init_readlink(fuse_req *request,
-                            fuse_ino_t ino)
+                            fuse_ino_t ino,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_READLINK);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->readlink_task.set_ino(ino);
 
     fh_hash = get_client()->get_nfs_inode_from_ino(ino)->get_crc();
@@ -589,10 +603,11 @@ void rpc_task::init_setattr(fuse_req *request,
                             fuse_ino_t ino,
                             const struct stat *attr,
                             int to_set,
-                            struct fuse_file_info *file)
+                            struct fuse_file_info *file,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_SETATTR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->setattr_task.set_ino(ino);
     rpc_api->setattr_task.set_fuse_file(file);
     rpc_api->setattr_task.set_attribute_and_mask(attr, to_set);
@@ -605,10 +620,11 @@ void rpc_task::init_readdir(fuse_req *request,
                             size_t size,
                             off_t offset,
                             off_t target_offset,
-                            struct fuse_file_info *file)
+                            struct fuse_file_info *file,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_READDIR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->readdir_task.set_ino(ino);
     rpc_api->readdir_task.set_size(size);
     rpc_api->readdir_task.set_offset(offset);
@@ -623,10 +639,11 @@ void rpc_task::init_readdirplus(fuse_req *request,
                                 size_t size,
                                 off_t offset,
                                 off_t target_offset,
-                                struct fuse_file_info *file)
+                                struct fuse_file_info *file,
+                                const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_READDIRPLUS);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->readdir_task.set_ino(ino);
     rpc_api->readdir_task.set_size(size);
     rpc_api->readdir_task.set_offset(offset);
@@ -2374,7 +2391,7 @@ void rename_callback(
      *       unlink, which means we will not get any other call for this inode,
      *       so we can safely access the inode w/o lock.
      */
-    if (silly_rename) {
+    if (silly_rename && NFS_STATUS(res) != NFS3ERR_JUKEBOX) {
         const fuse_ino_t silly_rename_ino =
             task->rpc_api->rename_task.get_silly_rename_ino();
         assert(client->magic == NFS_CLIENT_MAGIC);
@@ -2550,7 +2567,9 @@ handle_success:
                     task->rpc_api->rename_task.get_oldparent_ino(),
                     task->rpc_api->rename_task.get_oldname(),
                     parent_ino,
-                    task->rpc_api->rename_task.get_name());
+                    task->rpc_api->rename_task.get_name(),
+                    false, 0, 0, nullptr,
+                    &task->rpc_api->caller_credentials);
 
                 rename_tsk->run_rename();
 
@@ -2740,9 +2759,6 @@ void rpc_task::run_write()
     // There should not be any writes running for this RPC task initially.
     assert(num_ongoing_backend_writes == 0);
 
-    // Update cached write timestamp, if needed.
-    inode->stamp_cached_write();
-
     /*
      * Don't issue new writes if some previous write had failed with error.
      * Since we store the write_error insid the nfs_inode it'll remain set
@@ -2807,6 +2823,7 @@ void rpc_task::run_write()
             if (error_code != 0) {
                 break;
             }
+            error_code = EAGAIN;
             continue;
         }
         if (error_code != EAGAIN) {
@@ -3271,26 +3288,6 @@ void rpc_task::run_setattr()
     const struct stat *attr = rpc_api->setattr_task.get_attr();
     const int valid = rpc_api->setattr_task.get_attr_flags_to_set();
     bool rpc_retry;
-
-    /*
-     * If this is a setattr(mtime) call called for updating mtime of a file
-     * under write in writeback mode, skip the call and return cached
-     * attributes. Note that write requests sent to NFS server will correctly
-     * update the mtime so we don't need to do that.
-     * Since fuse doesn't provide us a way to turn off these setattr(mtime)
-     * calls, we have this hack.
-     */
-    if ((valid && !(valid & ~FUSE_SET_ATTR_MTIME)) &&
-        inode->skip_mtime_update(attr->st_mtim)) {
-        /*
-         * Set fuse kernel attribute cache timeout to the current attribute
-         * cache timeout for this inode, as per the recent revalidation
-         * experience.
-         */
-        AZLogDebug("[{}] Skipping mtime update", ino);
-        reply_attr(inode->get_attr(), inode->get_actimeo());
-        return;
-    }
 
     do {
         SETATTR3args args;
@@ -4911,7 +4908,8 @@ static void readdir_callback(
         task->rpc_api->readdir_task.get_size(),
         last_valid_offset,
         task->rpc_api->readdir_task.get_target_offset(),
-        task->rpc_api->readdir_task.get_fuse_file());
+        task->rpc_api->readdir_task.get_fuse_file(),
+        &task->rpc_api->caller_credentials);
 
     assert(child_tsk->rpc_api->parent_task == nullptr);
 
@@ -5406,7 +5404,8 @@ static void readdirplus_callback(
         task->rpc_api->readdir_task.get_size(),
         last_valid_offset,
         task->rpc_api->readdir_task.get_target_offset(),
-        task->rpc_api->readdir_task.get_fuse_file());
+        task->rpc_api->readdir_task.get_fuse_file(),
+        &task->rpc_api->caller_credentials);
 
     assert(child_tsk->rpc_api->parent_task == nullptr);
 

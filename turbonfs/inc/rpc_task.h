@@ -1833,7 +1833,8 @@ public:
      */
     void init_lookup(fuse_req *request,
                      const char *name,
-                     fuse_ino_t parent_ino);
+                     fuse_ino_t parent_ino,
+                     const auth_unix_credential_snapshot *credentials = nullptr);
     void run_lookup();
 
     /*
@@ -1855,7 +1856,8 @@ public:
      */
     void init_access(fuse_req *request,
                      fuse_ino_t ino,
-                     int mask);
+                     int mask,
+                     const auth_unix_credential_snapshot *credentials = nullptr);
     void run_access();
 
     /*
@@ -1888,7 +1890,8 @@ public:
      * init/run methods for the GETATTR RPC.
      */
     void init_getattr(fuse_req *request,
-                      fuse_ino_t ino);
+                      fuse_ino_t ino,
+                      const auth_unix_credential_snapshot *credentials = nullptr);
     void run_getattr();
 
     /*
@@ -1903,11 +1906,13 @@ public:
                       fuse_ino_t ino,
                       const struct stat *attr,
                       int to_set,
-                      struct fuse_file_info *file);
+                      struct fuse_file_info *file,
+                      const auth_unix_credential_snapshot *credentials = nullptr);
     void run_setattr();
 
     void init_statfs(fuse_req *request,
-                     fuse_ino_t ino);
+                     fuse_ino_t ino,
+                     const auth_unix_credential_snapshot *credentials = nullptr);
     void run_statfs();
 
     /*
@@ -1917,7 +1922,8 @@ public:
                           fuse_ino_t parent_ino,
                           const char *name,
                           mode_t mode,
-                          struct fuse_file_info *file);
+                          struct fuse_file_info *file,
+                          const auth_unix_credential_snapshot *credentials = nullptr);
     void run_create_file();
 
     /*
@@ -1926,7 +1932,8 @@ public:
     void init_mknod(fuse_req *request,
                     fuse_ino_t parent_ino,
                     const char *name,
-                    mode_t mode);
+                    mode_t mode,
+                    const auth_unix_credential_snapshot *credentials = nullptr);
     void run_mknod();
 
     /*
@@ -1935,7 +1942,8 @@ public:
     void init_mkdir(fuse_req *request,
                     fuse_ino_t parent_ino,
                     const char *name,
-                    mode_t mode);
+                    mode_t mode,
+                    const auth_unix_credential_snapshot *credentials = nullptr);
     void run_mkdir();
 
     /*
@@ -1944,7 +1952,8 @@ public:
     void init_unlink(fuse_req *request,
                      fuse_ino_t parent_ino,
                      const char *name,
-                     bool for_silly_rename);
+                     bool for_silly_rename,
+                     const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_unlink();
 
@@ -1953,7 +1962,8 @@ public:
      */
     void init_rmdir(fuse_req *request,
                     fuse_ino_t parent_ino,
-                    const char *name);
+                    const char *name,
+                    const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_rmdir();
 
@@ -1963,7 +1973,8 @@ public:
     void init_symlink(fuse_req *request,
                       const char *link,
                       fuse_ino_t parent_ino,
-                      const char *name);
+                      const char *name,
+                      const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_symlink();
 
@@ -2010,7 +2021,8 @@ public:
                      bool silly_rename = false,
                      fuse_ino_t silly_rename_ino = 0,
                      fuse_ino_t oldparent_ino = 0,
-                     const char *old_name = nullptr);
+                     const char *old_name = nullptr,
+                     const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_rename();
 
@@ -2018,7 +2030,8 @@ public:
      * init/run methods for the READLINK RPC.
      */
     void init_readlink(fuse_req *request,
-                       fuse_ino_t ino);
+                       fuse_ino_t ino,
+                       const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_readlink();
 
@@ -2028,7 +2041,8 @@ public:
                      size_t size,
                      off_t offset,
                      off_t target_offset,
-                     struct fuse_file_info *file);
+                     struct fuse_file_info *file,
+                     const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_readdir();
 
@@ -2038,7 +2052,8 @@ public:
                          size_t size,
                          off_t offset,
                          off_t target_offset,
-                         struct fuse_file_info *file);
+                         struct fuse_file_info *file,
+                         const auth_unix_credential_snapshot *credentials = nullptr);
 
     void run_readdirplus();
 
@@ -2076,9 +2091,16 @@ public:
         return fh_hash;
     }
 
-    void set_fuse_req(fuse_req *request)
+    // Continuations pass the original snapshot, even if its process has exited.
+    void set_fuse_req(
+        fuse_req *request,
+        const auth_unix_credential_snapshot *credentials = nullptr)
     {
         rpc_api->req = request;
+        if (credentials != nullptr) {
+            rpc_api->caller_credentials = *credentials;
+            return;
+        }
         rpc_api->caller_credentials.clear();
 
         if (request == nullptr) {
@@ -2591,6 +2613,7 @@ public:
                              const char *name, const struct stat *stbuf,
                              off_t off);
     const struct fuse_ctx *fuse_req_ctx(fuse_req_t req);
+    int fuse_req_getgroups(fuse_req_t req, int size, gid_t list[]);
 #endif
 };
 

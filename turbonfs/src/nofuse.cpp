@@ -567,14 +567,34 @@ done:
     return 0;
 }
 
-/*
- * TODO: Make this return proper values.
- */
 const struct fuse_ctx *rpc_task::fuse_req_ctx(fuse_req_t req)
 {
+    return &_FR2PXT(req)->caller_context;
+}
+
+int rpc_task::fuse_req_getgroups(fuse_req_t req, int size, gid_t list[])
+{
     [[maybe_unused]] PXT *pxtask = _FR2PXT(req);
-    static struct fuse_ctx ctx = {0, 0, 100, 0};
-    return &ctx;
+    if (size < 0 || (size > 0 && list == nullptr)) {
+        return -EINVAL;
+    }
+
+    const int count = ::getgroups(0, nullptr);
+    if (count < 0) {
+        return -errno;
+    }
+    if (size == 0 || count == 0) {
+        return count;
+    }
+
+    // getgroups() cannot truncate to the AUTH_UNIX limit like libfuse does.
+    std::vector<gid_t> groups(count);
+    const int result = ::getgroups(count, groups.data());
+    if (result < 0) {
+        return -errno;
+    }
+    std::copy_n(groups.data(), std::min(size, result), list);
+    return result;
 }
 
 extern "C" {
