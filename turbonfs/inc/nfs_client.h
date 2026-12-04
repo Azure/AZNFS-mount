@@ -27,6 +27,7 @@
  * - bytes_chunk_cache::chunkmap_lock_43
  * - membuf::mb_lock_44
  * - membuf::flush_waiters_lock_44
+ * - nfs_connection::credential_mutex_45
  */
 
 extern "C" {
@@ -308,6 +309,21 @@ public:
     struct nfs_context* get_nfs_context(conn_sched_t csched,
                                         uint32_t fh_hash) const;
 
+    std::recursive_mutex& get_credential_mutex(
+        const struct nfs_context *nfs) const;
+
+    template <typename IssueRpc>
+    struct rpc_pdu *issue_rpc_with_service_credentials(
+        struct nfs_context *nfs,
+        IssueRpc issue_rpc)
+    {
+        std::lock_guard<std::recursive_mutex> lock(get_credential_mutex(nfs));
+        nfs_set_uid(nfs, 0);
+        nfs_set_gid(nfs, 0);
+        nfs_set_auxiliary_gids(nfs, 0, nullptr);
+        return issue_rpc(nfs_get_rpc_context(nfs));
+    }
+
     /*
      * Given an inode number, return the nfs_inode structure.
      * For efficient access we use the address of the nfs_inode structure as
@@ -440,7 +456,8 @@ public:
     void getattr(
         fuse_req_t req,
         fuse_ino_t ino,
-        struct fuse_file_info* file);
+        struct fuse_file_info* file,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Issue a sync GETATTR RPC call to filehandle 'fh' and save the received
@@ -451,26 +468,30 @@ public:
                       fuse_ino_t ino,
                       struct fattr3& attr);
 
-    void statfs(fuse_req_t req, fuse_ino_t ino);
+    void statfs(fuse_req_t req, fuse_ino_t ino,
+                const auth_unix_credential_snapshot *credentials = nullptr);
 
     void create(
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
         mode_t mode,
-        struct fuse_file_info* file);
+        struct fuse_file_info* file,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void mknod(
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
-        mode_t mode);
+        mode_t mode,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void mkdir(
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
-        mode_t mode);
+        mode_t mode,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Try to perform silly rename of the given file (parent_ino/name) and
@@ -518,18 +539,21 @@ public:
         fuse_req_t req,
         fuse_ino_t parent_ino,
         const char *name,
-        bool for_silly_rename);
+        bool for_silly_rename,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void rmdir(
         fuse_req_t req,
         fuse_ino_t parent_ino,
-        const char* name);
+        const char* name,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void symlink(
         fuse_req_t req,
         const char *link,
         fuse_ino_t parent_ino,
-        const char *name);
+        const char *name,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * silly_rename must be passed as true if this is a silly rename and not
@@ -551,23 +575,27 @@ public:
         bool silly_rename = false,
         fuse_ino_t silly_rename_ino = 0,
         fuse_ino_t oldparent_ino = 0,
-        const char *old_name = nullptr);
+        const char *old_name = nullptr,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void readlink(
         fuse_req_t req,
-        fuse_ino_t ino);
+        fuse_ino_t ino,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void setattr(
         fuse_req_t req,
         fuse_ino_t ino,
         const struct stat* attr,
         int to_set,
-        struct fuse_file_info* file);
+        struct fuse_file_info* file,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void lookup(
         fuse_req_t req,
         fuse_ino_t parent_ino,
-        const char* name);
+        const char* name,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Sync version of lookup().
@@ -580,12 +608,15 @@ public:
     int lookup_sync(
         fuse_ino_t parent_ino,
         const char *name,
-        fuse_ino_t& child_ino);
+        fuse_ino_t& child_ino,
+        fuse_req_t req = nullptr,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void access(
         fuse_req_t req,
         fuse_ino_t ino,
-        int mask);
+        int mask,
+        const auth_unix_credential_snapshot *credentials = nullptr);
 
     void write(
         fuse_req_t req,

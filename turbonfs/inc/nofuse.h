@@ -480,6 +480,8 @@ struct fdinfo
 typedef struct posix_task
 {
     const uint32_t magic = POSIX_TASK_MAGIC;
+    const struct fuse_ctx caller_context = {
+        ::geteuid(), ::getegid(), ::getpid(), 0};
 
     /**
      * Called by issuer thread to wait on cv after making the aznfsc_ll_* call.

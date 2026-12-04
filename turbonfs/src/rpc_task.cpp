@@ -251,10 +251,11 @@ const std::string rpc_task::fuse_opcode_to_string(fuse_opcode opcode)
 
 void rpc_task::init_lookup(fuse_req *request,
                            const char *name,
-                           fuse_ino_t parent_ino)
+                           fuse_ino_t parent_ino,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_LOOKUP);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->lookup_task.set_file_name(name);
     rpc_api->lookup_task.set_parent_ino(parent_ino);
     rpc_api->lookup_task.set_fuse_file(nullptr);
@@ -276,7 +277,8 @@ void rpc_task::do_proxy_lookup() const
 
     proxy_task->init_lookup(get_fuse_req(),
                             rpc_api->get_file_name(),
-                            rpc_api->get_parent_ino());
+                            rpc_api->get_parent_ino(),
+                            &rpc_api->caller_credentials);
 
     /*
      * Proxy lookup task has additional fields that need to be set
@@ -305,10 +307,11 @@ void rpc_task::do_proxy_lookup() const
 
 void rpc_task::init_access(fuse_req *request,
                            fuse_ino_t ino,
-                           int mask)
+                           int mask,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_ACCESS);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->access_task.set_ino(ino);
     rpc_api->access_task.set_mask(mask);
 
@@ -366,10 +369,11 @@ void rpc_task::init_write_be(fuse_ino_t ino)
 }
 
 void rpc_task::init_getattr(fuse_req *request,
-                            fuse_ino_t ino)
+                            fuse_ino_t ino,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_GETATTR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->getattr_task.set_ino(ino);
 
     fh_hash = get_client()->get_nfs_inode_from_ino(ino)->get_crc();
@@ -400,17 +404,19 @@ void rpc_task::do_proxy_getattr() const
         get_client()->get_rpc_task_helper()->alloc_rpc_task_reserved(FUSE_GETATTR);
 
     proxy_task->init_getattr(get_fuse_req(),
-                             rpc_api->get_ino());
+                             rpc_api->get_ino(),
+                             &rpc_api->caller_credentials);
     proxy_task->set_proxy_op_type(get_op_type());
 
     proxy_task->run_getattr();
 }
 
 void rpc_task::init_statfs(fuse_req *request,
-                           fuse_ino_t ino)
+                           fuse_ino_t ino,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_STATFS);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->statfs_task.set_ino(ino);
 
     fh_hash = get_client()->get_nfs_inode_from_ino(ino)->get_crc();
@@ -420,10 +426,11 @@ void rpc_task::init_create_file(fuse_req *request,
                                 fuse_ino_t parent_ino,
                                 const char *name,
                                 mode_t mode,
-                                struct fuse_file_info *file)
+                                struct fuse_file_info *file,
+                                const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_CREATE);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -444,10 +451,11 @@ void rpc_task::init_create_file(fuse_req *request,
 void rpc_task::init_mknod(fuse_req *request,
                           fuse_ino_t parent_ino,
                           const char *name,
-                          mode_t mode)
+                          mode_t mode,
+                          const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_MKNOD);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -466,10 +474,11 @@ void rpc_task::init_mknod(fuse_req *request,
 void rpc_task::init_mkdir(fuse_req *request,
                           fuse_ino_t parent_ino,
                           const char *name,
-                          mode_t mode)
+                          mode_t mode,
+                          const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_MKDIR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -488,10 +497,11 @@ void rpc_task::init_mkdir(fuse_req *request,
 void rpc_task::init_unlink(fuse_req *request,
                            fuse_ino_t parent_ino,
                            const char *name,
-                           bool for_silly_rename)
+                           bool for_silly_rename,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_UNLINK);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->unlink_task.set_parent_ino(parent_ino);
     rpc_api->unlink_task.set_file_name(name);
     rpc_api->unlink_task.set_for_silly_rename(for_silly_rename);
@@ -501,10 +511,11 @@ void rpc_task::init_unlink(fuse_req *request,
 
 void rpc_task::init_rmdir(fuse_req *request,
                           fuse_ino_t parent_ino,
-                          const char *name)
+                          const char *name,
+                          const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_RMDIR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->rmdir_task.set_parent_ino(parent_ino);
     rpc_api->rmdir_task.set_dir_name(name);
 
@@ -514,10 +525,11 @@ void rpc_task::init_rmdir(fuse_req *request,
 void rpc_task::init_symlink(fuse_req *request,
                             const char *link,
                             fuse_ino_t parent_ino,
-                            const char *name)
+                            const char *name,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_SYMLINK);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
 
     const fuse_ctx *ctx = fuse_req_ctx(request);
     assert(ctx != nullptr);
@@ -545,7 +557,8 @@ void rpc_task::init_rename(fuse_req *request,
                            bool silly_rename,
                            fuse_ino_t silly_rename_ino,
                            fuse_ino_t oldparent_ino,
-                           const char *old_name)
+                           const char *old_name,
+                           const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_RENAME);
 
@@ -556,7 +569,7 @@ void rpc_task::init_rename(fuse_req *request,
     assert(silly_rename == (silly_rename_ino != 0));
     assert(!silly_rename || (parent_ino == newparent_ino));
 
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->rename_task.set_parent_ino(parent_ino);
     rpc_api->rename_task.set_name(name);
     rpc_api->rename_task.set_newparent_ino(newparent_ino);
@@ -576,10 +589,11 @@ void rpc_task::init_rename(fuse_req *request,
 }
 
 void rpc_task::init_readlink(fuse_req *request,
-                            fuse_ino_t ino)
+                            fuse_ino_t ino,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_READLINK);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->readlink_task.set_ino(ino);
 
     fh_hash = get_client()->get_nfs_inode_from_ino(ino)->get_crc();
@@ -589,10 +603,11 @@ void rpc_task::init_setattr(fuse_req *request,
                             fuse_ino_t ino,
                             const struct stat *attr,
                             int to_set,
-                            struct fuse_file_info *file)
+                            struct fuse_file_info *file,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_SETATTR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->setattr_task.set_ino(ino);
     rpc_api->setattr_task.set_fuse_file(file);
     rpc_api->setattr_task.set_attribute_and_mask(attr, to_set);
@@ -605,10 +620,11 @@ void rpc_task::init_readdir(fuse_req *request,
                             size_t size,
                             off_t offset,
                             off_t target_offset,
-                            struct fuse_file_info *file)
+                            struct fuse_file_info *file,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_READDIR);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->readdir_task.set_ino(ino);
     rpc_api->readdir_task.set_size(size);
     rpc_api->readdir_task.set_offset(offset);
@@ -623,10 +639,11 @@ void rpc_task::init_readdirplus(fuse_req *request,
                                 size_t size,
                                 off_t offset,
                                 off_t target_offset,
-                                struct fuse_file_info *file)
+                                struct fuse_file_info *file,
+                                const auth_unix_credential_snapshot *credentials)
 {
     assert(get_op_type() == FUSE_READDIRPLUS);
-    set_fuse_req(request);
+    set_fuse_req(request, credentials);
     rpc_api->readdir_task.set_ino(ino);
     rpc_api->readdir_task.set_size(size);
     rpc_api->readdir_task.set_offset(offset);
@@ -1078,8 +1095,8 @@ void rpc_task::issue_commit_rpc()
         rpc_retry = false;
         stats.on_rpc_issue();
 
-        if (rpc_nfs3_commit_task(get_rpc_ctx(),
-                                 commit_callback, &args, this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_commit_task,
+                                       commit_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -1238,7 +1255,7 @@ void bc_iovec::on_io_fail(int status)
         assert(mb->is_inuse() && mb->is_locked());
         assert(mb->is_flushing() && mb->is_dirty() && mb->is_uptodate());
 
-        mb->clear_flushing();
+        mb->clear_flushing(true);
         mb->clear_locked();
         mb->clear_inuse();
         iov++;
@@ -1378,8 +1395,9 @@ static void write_iov_callback(
              * child write too.
              */
             if (task->rpc_api->parent_task) {
-                write_task->rpc_api->parent_task = task->rpc_api->parent_task;
+                write_task->set_parent_task(task->rpc_api->parent_task);
             }
+            write_task->inherit_caller_credentials(*task);
 
             task->rpc_api->pvt = nullptr;
 
@@ -1498,6 +1516,14 @@ bool rpc_task::add_bc(const bytes_chunk& bc)
     struct bc_iovec *bciov = (struct bc_iovec *) rpc_api->pvt;
     assert(bciov->magic == BC_IOVEC_MAGIC);
 
+    const auth_unix_credential_snapshot& credentials =
+        bc.get_membuf()->get_write_credentials();
+    if (!bciov->bcq.empty() &&
+        !(rpc_api->caller_credentials == credentials)) {
+        return false;
+    }
+    assert(rpc_api->caller_credentials == credentials);
+
     return bciov->add_bc(bc);
 }
 
@@ -1570,11 +1596,10 @@ void rpc_task::issue_write_rpc()
         rpc_retry = false;
         stats.on_rpc_issue();
 
-        if (rpc_nfs3_writev_task(get_rpc_ctx(),
-                                 write_iov_callback, &args,
-                                 bciov->iov,
-                                 bciov->iovcnt,
-                                 this) == NULL) {
+        if (issue_rpc_with_credentials([&](struct rpc_context *rpc) {
+            return rpc_nfs3_writev_task(rpc, write_iov_callback, &args,
+                            bciov->iov, bciov->iovcnt, this);
+            }) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -2366,7 +2391,7 @@ void rename_callback(
      *       unlink, which means we will not get any other call for this inode,
      *       so we can safely access the inode w/o lock.
      */
-    if (silly_rename) {
+    if (silly_rename && NFS_STATUS(res) != NFS3ERR_JUKEBOX) {
         const fuse_ino_t silly_rename_ino =
             task->rpc_api->rename_task.get_silly_rename_ino();
         assert(client->magic == NFS_CLIENT_MAGIC);
@@ -2396,6 +2421,8 @@ void rename_callback(
                 task->rpc_api->rename_task.get_newname();
             silly_rename_inode->parent_ino =
                 task->rpc_api->rename_task.get_newparent_ino();
+            silly_rename_inode->silly_rename_credentials =
+                task->rpc_api->caller_credentials;
             silly_rename_inode->is_silly_renamed = true;
 
             /*
@@ -2540,7 +2567,9 @@ handle_success:
                     task->rpc_api->rename_task.get_oldparent_ino(),
                     task->rpc_api->rename_task.get_oldname(),
                     parent_ino,
-                    task->rpc_api->rename_task.get_name());
+                    task->rpc_api->rename_task.get_name(),
+                    false, 0, 0, nullptr,
+                    &task->rpc_api->caller_credentials);
 
                 rename_tsk->run_rename();
 
@@ -2654,8 +2683,8 @@ void rpc_task::run_lookup()
          *       access the task object after making the libnfs call.
          */
         stats.on_rpc_issue();
-        if (rpc_nfs3_lookup_task(get_rpc_ctx(), lookup_callback, &args,
-                                 this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_lookup_task,
+                           lookup_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -2685,8 +2714,8 @@ void rpc_task::run_access()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_access_task(get_rpc_ctx(), access_callback, &args,
-                                        this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_access_task,
+                           access_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -2730,9 +2759,6 @@ void rpc_task::run_write()
     // There should not be any writes running for this RPC task initially.
     assert(num_ongoing_backend_writes == 0);
 
-    // Update cached write timestamp, if needed.
-    inode->stamp_cached_write();
-
     /*
      * Don't issue new writes if some previous write had failed with error.
      * Since we store the write_error insid the nfs_inode it'll remain set
@@ -2769,8 +2795,10 @@ void rpc_task::run_write()
      * Copy application data into chunk cache and initiate writes for all
      * membufs. We don't wait for the writes to actually finish, which means
      * we support buffered writes.
-     * Note that copy_to_cache() may return EAGAIN in the rare case where this
-     * writer thread races with another thread trying to read the same membuf.
+    * Note that copy_to_cache() may return EAGAIN when existing dirty data has
+    * different credentials and must be flushed before a partial overwrite,
+    * or in the rare case where this writer thread races with another thread
+    * trying to read the same membuf.
      * The membuf is bigger than what the writer wants to write and is not
      * uptodate, so the writer needs to wait for the the reader to read into
      * the membuf and mark it uptodate before it can update the part it wants
@@ -2785,8 +2813,19 @@ void rpc_task::run_write()
      * as failing a write is not good, so we better be sure we tried enough.
      */
     for (int i = 0; i < 100; i++) {
-        error_code = inode->copy_to_cache(bufv, offset,
-                                          &extent_left, &extent_right);
+        bool flush_required = false;
+        error_code = inode->copy_to_cache(
+            bufv, offset, &extent_left, &extent_right,
+            rpc_api->caller_credentials, &flush_required);
+        if (flush_required) {
+            assert(error_code == EAGAIN);
+            error_code = inode->flush_cache_and_wait();
+            if (error_code != 0) {
+                break;
+            }
+            error_code = EAGAIN;
+            continue;
+        }
         if (error_code != EAGAIN) {
             break;
         }
@@ -2898,8 +2937,8 @@ void rpc_task::run_getattr()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_getattr_task(get_rpc_ctx(), getattr_callback, &args,
-                                  this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_getattr_task,
+                           getattr_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -2928,8 +2967,8 @@ void rpc_task::run_statfs()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_fsstat_task(get_rpc_ctx(), statfs_callback, &args,
-                                 this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_fsstat_task,
+                           statfs_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -2971,8 +3010,9 @@ void rpc_task::run_create_file()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_create_task(get_rpc_ctx(), createfile_callback, &args,
-                                 this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_create_task,
+                                       createfile_callback, &args,
+                                       this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3016,8 +3056,8 @@ void rpc_task::run_mknod()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_create_task(get_rpc_ctx(), mknod_callback, &args,
-                                 this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_create_task,
+                                       mknod_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3055,8 +3095,8 @@ void rpc_task::run_mkdir()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_mkdir_task(get_rpc_ctx(), mkdir_callback, &args,
-                                this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_mkdir_task,
+                           mkdir_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3086,8 +3126,8 @@ void rpc_task::run_unlink()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_remove_task(get_rpc_ctx(),
-                                 unlink_callback, &args, this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_remove_task,
+                           unlink_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3118,8 +3158,8 @@ void rpc_task::run_rmdir()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_rmdir_task(get_rpc_ctx(),
-                                rmdir_callback, &args, this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_rmdir_task,
+                           rmdir_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3158,10 +3198,8 @@ void rpc_task::run_symlink()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_symlink_task(get_rpc_ctx(),
-                                         symlink_callback,
-                                         &args,
-                                         this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_symlink_task,
+                                       symlink_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3194,10 +3232,8 @@ void rpc_task::run_rename()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_rename_task(get_rpc_ctx(),
-                                        rename_callback,
-                                        &args,
-                                        this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_rename_task,
+                           rename_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3226,10 +3262,8 @@ void rpc_task::run_readlink()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_readlink_task(get_rpc_ctx(),
-                                          readlink_callback,
-                                          &args,
-                                          this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_readlink_task,
+                           readlink_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3254,26 +3288,6 @@ void rpc_task::run_setattr()
     const struct stat *attr = rpc_api->setattr_task.get_attr();
     const int valid = rpc_api->setattr_task.get_attr_flags_to_set();
     bool rpc_retry;
-
-    /*
-     * If this is a setattr(mtime) call called for updating mtime of a file
-     * under write in writeback mode, skip the call and return cached
-     * attributes. Note that write requests sent to NFS server will correctly
-     * update the mtime so we don't need to do that.
-     * Since fuse doesn't provide us a way to turn off these setattr(mtime)
-     * calls, we have this hack.
-     */
-    if ((valid && !(valid & ~FUSE_SET_ATTR_MTIME)) &&
-        inode->skip_mtime_update(attr->st_mtim)) {
-        /*
-         * Set fuse kernel attribute cache timeout to the current attribute
-         * cache timeout for this inode, as per the recent revalidation
-         * experience.
-         */
-        AZLogDebug("[{}] Skipping mtime update", ino);
-        reply_attr(inode->get_attr(), inode->get_actimeo());
-        return;
-    }
 
     do {
         SETATTR3args args;
@@ -3349,8 +3363,8 @@ void rpc_task::run_setattr()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_setattr_task(get_rpc_ctx(), setattr_callback, &args,
-                                  this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_setattr_task,
+                           setattr_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -3672,7 +3686,7 @@ void rpc_task::run_read()
                 bc_vec[i].offset);
 
             // Set the parent task of the child to the current RPC task.
-            child_tsk->rpc_api->parent_task = this;
+            child_tsk->set_parent_task(this);
 
             /*
              * Set "bytes read" to 0 and this will be updated as data is read,
@@ -4086,7 +4100,7 @@ static void read_callback(
              * current RPC task. This is required if the current task itself
              * is one of the child tasks running part of the fuse read request.
              */
-            child_tsk->rpc_api->parent_task = parent_task;
+            child_tsk->set_parent_task(parent_task);
 
             /*
              * Child task must continue to fill the same bc.
@@ -4129,13 +4143,13 @@ static void read_callback(
                  */
                 rpc_retry = false;
                 child_tsk->get_stats().on_rpc_issue();
-                if (rpc_nfs3_read_task(
-                        child_tsk->get_rpc_ctx(),
-                        read_callback,
-                        bc->get_buffer() + bc->pvt,
-                        new_size,
-                        &new_args,
-                        (void *) new_ctx) == NULL) {
+                if (child_tsk->issue_rpc_with_credentials(
+                    [&](struct rpc_context *rpc) {
+                        return rpc_nfs3_read_task(
+                        rpc, read_callback,
+                        bc->get_buffer() + bc->pvt, new_size,
+                        &new_args, (void *) new_ctx);
+                    }) == NULL) {
                     child_tsk->get_stats().on_rpc_cancel();
                     /*
                      * Most common reason for this is memory allocation failure,
@@ -4407,13 +4421,11 @@ void rpc_task::read_from_server(struct bytes_chunk &bc)
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_read_task(
-                get_rpc_ctx(), /* This round robins request across connections */
-                read_callback,
-                bc.get_buffer() + bc.pvt,
-                args.count,
-                &args,
-                (void *) ctx) == NULL) {
+            if (issue_rpc_with_credentials([&](struct rpc_context *rpc) {
+                return rpc_nfs3_read_task(rpc, read_callback,
+                              bc.get_buffer() + bc.pvt,
+                              args.count, &args, (void *) ctx);
+                }) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -4896,7 +4908,8 @@ static void readdir_callback(
         task->rpc_api->readdir_task.get_size(),
         last_valid_offset,
         task->rpc_api->readdir_task.get_target_offset(),
-        task->rpc_api->readdir_task.get_fuse_file());
+        task->rpc_api->readdir_task.get_fuse_file(),
+        &task->rpc_api->caller_credentials);
 
     assert(child_tsk->rpc_api->parent_task == nullptr);
 
@@ -5391,7 +5404,8 @@ static void readdirplus_callback(
         task->rpc_api->readdir_task.get_size(),
         last_valid_offset,
         task->rpc_api->readdir_task.get_target_offset(),
-        task->rpc_api->readdir_task.get_fuse_file());
+        task->rpc_api->readdir_task.get_fuse_file(),
+        &task->rpc_api->caller_credentials);
 
     assert(child_tsk->rpc_api->parent_task == nullptr);
 
@@ -5509,10 +5523,8 @@ void rpc_task::fetch_readdir_entries_from_server()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_readdir_task(get_rpc_ctx(),
-                                  readdir_callback,
-                                  &args,
-                                  this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_readdir_task,
+                           readdir_callback, &args, this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,
@@ -5575,10 +5587,9 @@ void rpc_task::fetch_readdirplus_entries_from_server()
 
         rpc_retry = false;
         stats.on_rpc_issue();
-        if (rpc_nfs3_readdirplus_task(get_rpc_ctx(),
-                                      readdirplus_callback,
-                                      &args,
-                                      this) == NULL) {
+        if (issue_rpc_with_credentials(rpc_nfs3_readdirplus_task,
+                           readdirplus_callback, &args,
+                           this) == NULL) {
             stats.on_rpc_cancel();
             /*
              * Most common reason for this is memory allocation failure,

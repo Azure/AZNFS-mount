@@ -139,11 +139,17 @@ static void aznfsc_ll_init(void *userdata,
     // conn->want |= FUSE_CAP_AUTO_INVAL_DATA;
     // conn->want |= FUSE_CAP_ASYNC_DIO;
 
-    if (aznfsc_cfg.cache.data.kernel.enable) {
-        conn->want |= FUSE_CAP_WRITEBACK_CACHE;
-    } else {
-        conn->want &= ~FUSE_CAP_WRITEBACK_CACHE;
+    /*
+     * Delayed kernel writes have invalid uid/gid/pid and may use a different
+     * file handle than the writer. Keep Turbo buffering, but require every
+     * FUSE write to retain the caller identity used for AUTH_UNIX.
+     */
+    if (aznfsc_cfg.cache.data.kernel.enable ||
+        (conn->want & FUSE_CAP_WRITEBACK_CACHE)) {
+        AZLogWarn("Disabling kernel writeback_cache to preserve caller "
+                  "credentials; Turbo buffered writes remain enabled");
     }
+    conn->want &= ~FUSE_CAP_WRITEBACK_CACHE;
 
     // conn->want |= FUSE_CAP_PARALLEL_DIROPS;
     conn->want &= ~FUSE_CAP_POSIX_ACL;

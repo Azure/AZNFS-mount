@@ -199,6 +199,7 @@ struct nfs_inode
     std::string silly_renamed_name;
     fuse_ino_t parent_ino = 0;
     int silly_rename_level = 0;
+    auth_unix_credential_snapshot silly_rename_credentials;
 
 private:
     /*
@@ -368,12 +369,6 @@ public:
      */
     std::atomic<int64_t> attr_timeout_secs = -1;
     std::atomic<int64_t> attr_timeout_timestamp = -1;
-
-    /*
-     * Time in usecs we received the last cached write for this inode.
-     * See discussion in stamp_cached_write() for details.
-     */
-    std::atomic<int64_t> last_cached_write = 0;
 
     // nfs_client owning this inode.
     struct nfs_client *const client;
@@ -1224,78 +1219,9 @@ public:
      * This calls revalidate().
      */
     struct nfs_inode *lookup(const char *filename,
-                             int *failure_status = nullptr);
-
-    /**
-     * Note usecs when the last cached write was received for this inode.
-     * A cached write is not a direct application write but writes cached
-     * by fuse kernel driver and then dispatched later as possibly bigger
-     * writes. These have fi->writepage set.
-     * We use this to decide if we need to no-op a setattr(mtime) call.
-     * Note that fuse does not provide filesystems a way to convey "nocmtime",
-     * i.e. fuse should not call setattr(mtime) to set file mtime during
-     * cached write calls. Fuse will not call setattr(mtime) if we are not
-     * using kernel cache as it expects the filesystem to manage mtime itself,
-     * but if kernel cache is used fuse calls setattr(mtime) very often which
-     * slows down the writes. Since our backing filesystem is NFS it'll take
-     * care of updating mtime and hence we can ignore such setattr(mtime)
-     * calls. To distinguish setattr(mtime) done as a result of writes from
-     * ones that are done as a result of explicit utime() call by application,
-     * we check if we have seen cached write recently.
-     */
-     void stamp_cached_write()
-     {
-         if (aznfsc_cfg.cache.data.kernel.enable) {
-             last_cached_write = get_current_usecs();
-         }
-     }
-
-     /**
-      * Should we skip setattr(mtime) call for this inode?
-      * See discussion above stamp_cached_write().
-      * new_mtime is the updated mtime that fuse wants to set.
-      * If we propose to skip mtime update, and inode's cached mtime is older
-      * than new_mtime, we refresh inode's cached mtime and ctime.
-      *
-      * LOCKS: Exclusive ilock_1.
-      */
-     bool skip_mtime_update(const struct timespec& new_mtime)
-     {
-        // Caller must pass a valid mtime.
-        assert(new_mtime.tv_sec != 0);
-
-        static const int64_t one_sec = 1000 * 1000ULL;
-        const int64_t now_usecs = get_current_usecs();
-        const int64_t now_msecs = now_usecs / 1000ULL;
-        const bool attrs_valid = (attr_timeout_timestamp >= now_msecs);
-        /*
-         * Kernel can be sending multiple writes/setattr in parallel over
-         * multiple fuse threads, hence last_cached_write may be greater
-         * than now_usecs.
-         */
-        const bool write_seen_recently =
-            ((last_cached_write > now_usecs) ||
-             ((now_usecs - last_cached_write) < one_sec));
-
-        /*
-         * We skip setattr(mtime) if we have seen a cached write in the last
-         * one sec and if we have valid cached attributes for this inode.
-         * Note that we need to return updated attributes in setattr response.
-         */
-        const bool skip = (write_seen_recently && attrs_valid);
-
-        if (skip) {
-            std::unique_lock<std::shared_mutex> lock(ilock_1);
-            if (compare_timespec(new_mtime, attr.st_mtim) > 0) {
-                attr.st_mtim = new_mtime;
-                if (compare_timespec(new_mtime, attr.st_ctim) > 0) {
-                    attr.st_ctim = new_mtime;
-                }
-            }
-        }
-
-        return skip;
-     }
+                             int *failure_status = nullptr,
+                             fuse_req_t req = nullptr,
+                             const auth_unix_credential_snapshot *credentials = nullptr);
 
     /**
      * Is commit pending for this inode?
@@ -1479,7 +1405,8 @@ public:
      * error. This can be passed as-is to the rpc_task reply_error() method to
      * convey the error to fuse.
      * EAGAIN is the special error code that would mean that caller must retry
-     * the current copy_to_cache() call.
+    * the current copy_to_cache() call. flush_required is set when dirty data
+    * from another caller must be flushed before that retry.
      *
      * Note: The membufs to which the data is copied will be marked dirty and
      *       uptodate once copy_to_cache() returns.
@@ -1487,7 +1414,9 @@ public:
     int copy_to_cache(const struct fuse_bufvec* bufv,
                       off_t offset,
                       uint64_t *extent_left,
-                      uint64_t *extent_right);
+                      uint64_t *extent_right,
+                      const auth_unix_credential_snapshot& credentials,
+                      bool *flush_required);
 
     /**
      * Flush the dirty file cache represented by filecache_handle and wait

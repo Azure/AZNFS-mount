@@ -278,9 +278,16 @@ void nfs_client::periodic_updater()
      *       commit completes, else we will account for write cache as read.
      */
     const uint64_t cache = bytes_chunk_cache::bytes_allocated_g;
-    const uint64_t wcache = bytes_chunk_cache::bytes_dirty_g +
-                            bytes_chunk_cache::bytes_commit_pending_g;
-    const uint64_t rcache = (uint64_t) std::max((int64_t)(cache - wcache), 0L);
+    const uint64_t sampled_wcache = bytes_chunk_cache::bytes_dirty_g +
+                                    bytes_chunk_cache::bytes_commit_pending_g;
+
+    /*
+     * These counters are independent atomics, so their samples do not form a
+     * coherent snapshot. Clamp writer usage to the sampled total before
+     * deriving reader usage.
+     */
+    const uint64_t wcache = std::min(sampled_wcache, cache);
+    const uint64_t rcache = cache - wcache;
 
     /*
      * Read cache usage as percent of max_cache.
@@ -309,7 +316,7 @@ void nfs_client::periodic_updater()
     const double pct_cache = (cache * 100.0) / max_cache;
 
     assert(pct_cache <= 100.0);
-    assert((pct_rcache + pct_wcache) <= pct_cache);
+    assert((rcache + wcache) == cache);
 
     double rscale = 1.0;
     double wscale = 1.0;
@@ -471,9 +478,24 @@ void nfs_client::jukebox_runner()
                               fmt::ptr(js->rpc_api->req),
                               js->rpc_api->lookup_task.get_parent_ino(),
                               js->rpc_api->lookup_task.get_file_name());
-                    lookup(js->rpc_api->req,
-                           js->rpc_api->lookup_task.get_parent_ino(),
-                           js->rpc_api->lookup_task.get_file_name());
+                    if (js->rpc_api->proxy_optype != (fuse_opcode) 0) {
+                        struct rpc_task *tsk =
+                            rpc_task_helper->alloc_rpc_task(FUSE_LOOKUP);
+                        tsk->init_lookup(
+                            js->rpc_api->req,
+                            js->rpc_api->lookup_task.get_file_name(),
+                            js->rpc_api->lookup_task.get_parent_ino(),
+                            &js->rpc_api->caller_credentials);
+                        tsk->set_proxy_op_type(js->rpc_api->proxy_optype);
+                        tsk->rpc_api->lookup_task.set_fuse_file(
+                            js->rpc_api->lookup_task.get_fuse_file());
+                        tsk->run_lookup();
+                    } else {
+                        lookup(js->rpc_api->req,
+                               js->rpc_api->lookup_task.get_parent_ino(),
+                               js->rpc_api->lookup_task.get_file_name(),
+                               &js->rpc_api->caller_credentials);
+                    }
                     break;
                 case FUSE_ACCESS:
                     AZLogWarn("[JUKEBOX REISSUE] ACCESS(req={}, "
@@ -483,16 +505,28 @@ void nfs_client::jukebox_runner()
                               js->rpc_api->access_task.get_mask());
                     access(js->rpc_api->req,
                            js->rpc_api->access_task.get_ino(),
-                           js->rpc_api->access_task.get_mask());
+                           js->rpc_api->access_task.get_mask(),
+                           &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_GETATTR:
                     AZLogWarn("[JUKEBOX REISSUE] GETATTR(req={}, ino={}, "
                               "fi=null)",
                               fmt::ptr(js->rpc_api->req),
                               js->rpc_api->getattr_task.get_ino());
-                    getattr(js->rpc_api->req,
+                    if (js->rpc_api->proxy_optype != (fuse_opcode) 0) {
+                        struct rpc_task *tsk =
+                            rpc_task_helper->alloc_rpc_task(FUSE_GETATTR);
+                        tsk->init_getattr(
+                            js->rpc_api->req,
                             js->rpc_api->getattr_task.get_ino(),
-                            nullptr);
+                            &js->rpc_api->caller_credentials);
+                        tsk->set_proxy_op_type(js->rpc_api->proxy_optype);
+                        tsk->run_getattr();
+                    } else {
+                        getattr(js->rpc_api->req,
+                                js->rpc_api->getattr_task.get_ino(),
+                                nullptr, &js->rpc_api->caller_credentials);
+                    }
                     break;
                 case FUSE_SETATTR:
                     AZLogWarn("[JUKEBOX REISSUE] SETATTR(req={}, ino={}, "
@@ -505,14 +539,16 @@ void nfs_client::jukebox_runner()
                             js->rpc_api->setattr_task.get_ino(),
                             js->rpc_api->setattr_task.get_attr(),
                             js->rpc_api->setattr_task.get_attr_flags_to_set(),
-                            js->rpc_api->setattr_task.get_fuse_file());
+                            js->rpc_api->setattr_task.get_fuse_file(),
+                            &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_STATFS:
                     AZLogWarn("[JUKEBOX REISSUE] STATFS(req={}, ino={})",
                               fmt::ptr(js->rpc_api->req),
                               js->rpc_api->statfs_task.get_ino());
                     statfs(js->rpc_api->req,
-                           js->rpc_api->statfs_task.get_ino());
+                           js->rpc_api->statfs_task.get_ino(),
+                           &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_CREATE:
                     AZLogWarn("[JUKEBOX REISSUE] CREATE(req={}, parent_ino={},"
@@ -526,7 +562,8 @@ void nfs_client::jukebox_runner()
                            js->rpc_api->create_task.get_parent_ino(),
                            js->rpc_api->create_task.get_file_name(),
                            js->rpc_api->create_task.get_mode(),
-                           js->rpc_api->create_task.get_fuse_file());
+                           js->rpc_api->create_task.get_fuse_file(),
+                           &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_MKNOD:
                     AZLogWarn("[JUKEBOX REISSUE] MKNOD(req={}, parent_ino={},"
@@ -538,7 +575,8 @@ void nfs_client::jukebox_runner()
                     mknod(js->rpc_api->req,
                            js->rpc_api->mknod_task.get_parent_ino(),
                            js->rpc_api->mknod_task.get_file_name(),
-                           js->rpc_api->mknod_task.get_mode());
+                           js->rpc_api->mknod_task.get_mode(),
+                           &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_MKDIR:
                     AZLogWarn("[JUKEBOX REISSUE] MKDIR(req={}, parent_ino={}, "
@@ -550,7 +588,8 @@ void nfs_client::jukebox_runner()
                     mkdir(js->rpc_api->req,
                           js->rpc_api->mkdir_task.get_parent_ino(),
                           js->rpc_api->mkdir_task.get_dir_name(),
-                          js->rpc_api->mkdir_task.get_mode());
+                          js->rpc_api->mkdir_task.get_mode(),
+                          &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_RMDIR:
                     AZLogWarn("[JUKEBOX REISSUE] RMDIR(req={}, parent_ino={}, "
@@ -560,7 +599,8 @@ void nfs_client::jukebox_runner()
                               js->rpc_api->rmdir_task.get_dir_name());
                     rmdir(js->rpc_api->req,
                           js->rpc_api->rmdir_task.get_parent_ino(),
-                          js->rpc_api->rmdir_task.get_dir_name());
+                          js->rpc_api->rmdir_task.get_dir_name(),
+                          &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_UNLINK:
                     AZLogWarn("[JUKEBOX REISSUE] UNLINK(req={}, parent_ino={}, "
@@ -572,7 +612,8 @@ void nfs_client::jukebox_runner()
                     unlink(js->rpc_api->req,
                            js->rpc_api->unlink_task.get_parent_ino(),
                            js->rpc_api->unlink_task.get_file_name(),
-                           js->rpc_api->unlink_task.get_for_silly_rename());
+                           js->rpc_api->unlink_task.get_for_silly_rename(),
+                           &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_SYMLINK:
                     AZLogWarn("[JUKEBOX REISSUE] SYMLINK(req={}, link={}, "
@@ -584,14 +625,16 @@ void nfs_client::jukebox_runner()
                     symlink(js->rpc_api->req,
                             js->rpc_api->symlink_task.get_link(),
                             js->rpc_api->symlink_task.get_parent_ino(),
-                            js->rpc_api->symlink_task.get_name());
+                            js->rpc_api->symlink_task.get_name(),
+                            &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_READLINK:
                     AZLogWarn("[JUKEBOX REISSUE] READLINK(req={}, ino={})",
                               fmt::ptr(js->rpc_api->req),
                               js->rpc_api->readlink_task.get_ino());
                     readlink(js->rpc_api->req,
-                             js->rpc_api->readlink_task.get_ino());
+                             js->rpc_api->readlink_task.get_ino(),
+                             &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_RENAME:
                     AZLogWarn("[JUKEBOX REISSUE] RENAME(req={}, parent_ino={}, "
@@ -615,7 +658,8 @@ void nfs_client::jukebox_runner()
                            js->rpc_api->rename_task.get_silly_rename(),
                            js->rpc_api->rename_task.get_silly_rename_ino(),
                            js->rpc_api->rename_task.get_oldparent_ino(),
-                           js->rpc_api->rename_task.get_oldname());
+                           js->rpc_api->rename_task.get_oldname(),
+                           &js->rpc_api->caller_credentials);
                     break;
                 case FUSE_READ:
                     AZLogWarn("[JUKEBOX REISSUE] READ(req={}, ino={}, "
@@ -627,7 +671,7 @@ void nfs_client::jukebox_runner()
                               fmt::ptr(js->rpc_api->read_task.get_fuse_file()));
                     jukebox_read(js->rpc_api);
                     break;
-                case FUSE_READDIR:
+                case FUSE_READDIR: {
                     AZLogWarn("[JUKEBOX REISSUE] READDIR(req={}, ino={}, "
                               "size={}, off={}, fi={})",
                               fmt::ptr(js->rpc_api->req),
@@ -635,13 +679,20 @@ void nfs_client::jukebox_runner()
                               js->rpc_api->readdir_task.get_size(),
                               js->rpc_api->readdir_task.get_offset(),
                               fmt::ptr(js->rpc_api->readdir_task.get_fuse_file()));
-                    readdir(js->rpc_api->req,
-                            js->rpc_api->readdir_task.get_ino(),
-                            js->rpc_api->readdir_task.get_size(),
-                            js->rpc_api->readdir_task.get_offset(),
-                            js->rpc_api->readdir_task.get_fuse_file());
+                    struct rpc_task *tsk =
+                        rpc_task_helper->alloc_rpc_task(FUSE_READDIR);
+                    tsk->init_readdir(
+                        js->rpc_api->req,
+                        js->rpc_api->readdir_task.get_ino(),
+                        js->rpc_api->readdir_task.get_size(),
+                        js->rpc_api->readdir_task.get_offset(),
+                        js->rpc_api->readdir_task.get_target_offset(),
+                        js->rpc_api->readdir_task.get_fuse_file(),
+                        &js->rpc_api->caller_credentials);
+                    tsk->fetch_readdir_entries_from_server();
                     break;
-                case FUSE_READDIRPLUS:
+                }
+                case FUSE_READDIRPLUS: {
                     AZLogWarn("[JUKEBOX REISSUE] READDIRPLUS(req={}, ino={}, "
                               "size={}, off={}, fi={})",
                               fmt::ptr(js->rpc_api->req),
@@ -649,12 +700,19 @@ void nfs_client::jukebox_runner()
                               js->rpc_api->readdir_task.get_size(),
                               js->rpc_api->readdir_task.get_offset(),
                               fmt::ptr(js->rpc_api->readdir_task.get_fuse_file()));
-                    readdirplus(js->rpc_api->req,
-                                js->rpc_api->readdir_task.get_ino(),
-                                js->rpc_api->readdir_task.get_size(),
-                                js->rpc_api->readdir_task.get_offset(),
-                                js->rpc_api->readdir_task.get_fuse_file());
+                    struct rpc_task *tsk =
+                        rpc_task_helper->alloc_rpc_task(FUSE_READDIRPLUS);
+                    tsk->init_readdirplus(
+                        js->rpc_api->req,
+                        js->rpc_api->readdir_task.get_ino(),
+                        js->rpc_api->readdir_task.get_size(),
+                        js->rpc_api->readdir_task.get_offset(),
+                        js->rpc_api->readdir_task.get_target_offset(),
+                        js->rpc_api->readdir_task.get_fuse_file(),
+                        &js->rpc_api->caller_credentials);
+                    tsk->fetch_readdirplus_entries_from_server();
                     break;
+                }
                 case FUSE_WRITE:
                     AZLogWarn("[JUKEBOX REISSUE] WRITE(req={}, ino={})",
                               fmt::ptr(js->rpc_api->req),
@@ -1150,11 +1208,18 @@ struct nfs_context* nfs_client::get_nfs_context(conn_sched_t csched,
     return transport.get_nfs_context(csched, fh_hash);
 }
 
-void nfs_client::lookup(fuse_req_t req, fuse_ino_t parent_ino, const char* name)
+std::recursive_mutex& nfs_client::get_credential_mutex(
+    const struct nfs_context *nfs) const
+{
+    return transport.get_credential_mutex(nfs);
+}
+
+void nfs_client::lookup(fuse_req_t req, fuse_ino_t parent_ino, const char* name,
+                        const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_LOOKUP);
 
-    tsk->init_lookup(req, name, parent_ino);
+    tsk->init_lookup(req, name, parent_ino, credentials);
     tsk->run_lookup();
 
     /*
@@ -1230,20 +1295,23 @@ static void lookup_sync_callback(
 
 int nfs_client::lookup_sync(fuse_ino_t parent_ino,
                             const char* name,
-                            fuse_ino_t& child_ino)
+                            fuse_ino_t& child_ino,
+                            fuse_req_t req,
+                            const auth_unix_credential_snapshot *credentials)
 {
     assert(name != nullptr);
 
     struct nfs_inode *parent_inode = get_nfs_inode_from_ino(parent_ino);
-    const uint32_t fh_hash = parent_inode->get_crc();
-    struct nfs_context *nfs_context =
-        get_nfs_context(CONN_SCHED_FH_HASH, fh_hash);
     struct rpc_task *task = nullptr;
     struct sync_rpc_context *ctx = nullptr;
     struct rpc_pdu *pdu = nullptr;
     struct rpc_context *rpc = nullptr;
     bool rpc_retry = false;
     int status = -1;
+    auth_unix_credential_snapshot caller_credentials;
+    if (credentials != nullptr) {
+        caller_credentials = *credentials;
+    }
 
     child_ino = 0;
     AZLogDebug("lookup_sync({}/{})", parent_ino, name);
@@ -1259,7 +1327,10 @@ try_again:
         }
 
         task = get_rpc_task_helper()->alloc_rpc_task(FUSE_LOOKUP);
-        task->init_lookup(nullptr /* fuse_req */, name, parent_ino);
+        task->init_lookup(req, name, parent_ino,
+                           credentials ? &caller_credentials : nullptr);
+        caller_credentials = task->rpc_api->caller_credentials;
+        credentials = &caller_credentials;
         task->rpc_api->pvt = &child_ino;
 
         if (ctx) {
@@ -1267,13 +1338,17 @@ try_again:
         }
 
         ctx = new sync_rpc_context(task, nullptr);
-        rpc = nfs_get_rpc_context(nfs_context);
         assert(!ctx->callback_called);
 
         rpc_retry = false;
         task->get_stats().on_rpc_issue();
-        if ((pdu = rpc_nfs3_lookup_task(rpc, lookup_sync_callback,
-                                        &args, ctx)) == NULL) {
+        pdu = task->issue_rpc_with_credentials(
+            [&](struct rpc_context *locked_rpc) {
+                rpc = locked_rpc;
+                return rpc_nfs3_lookup_task(
+                    locked_rpc, lookup_sync_callback, &args, ctx);
+            });
+        if (pdu == NULL) {
             task->get_stats().on_rpc_cancel();
             /*
              * This call fails due to internal issues like OOM etc
@@ -1344,11 +1419,12 @@ wait_more:
     return status;
 }
 
-void nfs_client::access(fuse_req_t req, fuse_ino_t ino, int mask)
+void nfs_client::access(fuse_req_t req, fuse_ino_t ino, int mask,
+                        const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_ACCESS);
 
-    tsk->init_access(req, ino, mask);
+    tsk->init_access(req, ino, mask, credentials);
     tsk->run_access();
 }
 
@@ -1371,7 +1447,8 @@ void nfs_client::write(fuse_req_t req, fuse_ino_t ino, struct fuse_bufvec *bufv,
 void nfs_client::getattr(
     fuse_req_t req,
     fuse_ino_t ino,
-    struct fuse_file_info *file)
+    struct fuse_file_info *file,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct nfs_inode *inode = get_nfs_inode_from_ino(ino);
 
@@ -1395,17 +1472,18 @@ void nfs_client::getattr(
 
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_GETATTR);
 
-    tsk->init_getattr(req, ino);
+    tsk->init_getattr(req, ino, credentials);
     tsk->run_getattr();
 }
 
 void nfs_client::statfs(
     fuse_req_t req,
-    fuse_ino_t ino)
+    fuse_ino_t ino,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_STATFS);
 
-    tsk->init_statfs(req, ino);
+    tsk->init_statfs(req, ino, credentials);
     tsk->run_statfs();
 }
 
@@ -1414,11 +1492,12 @@ void nfs_client::create(
     fuse_ino_t parent_ino,
     const char* name,
     mode_t mode,
-    struct fuse_file_info* file)
+    struct fuse_file_info* file,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_CREATE);
 
-    tsk->init_create_file(req, parent_ino, name, mode, file);
+    tsk->init_create_file(req, parent_ino, name, mode, file, credentials);
     tsk->run_create_file();
 }
 
@@ -1426,11 +1505,12 @@ void nfs_client::mknod(
     fuse_req_t req,
     fuse_ino_t parent_ino,
     const char* name,
-    mode_t mode)
+    mode_t mode,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_MKNOD);
 
-    tsk->init_mknod(req, parent_ino, name, mode);
+    tsk->init_mknod(req, parent_ino, name, mode, credentials);
     tsk->run_mknod();
 }
 
@@ -1438,11 +1518,12 @@ void nfs_client::mkdir(
     fuse_req_t req,
     fuse_ino_t parent_ino,
     const char* name,
-    mode_t mode)
+    mode_t mode,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_MKDIR);
 
-    tsk->init_mkdir(req, parent_ino, name, mode);
+    tsk->init_mkdir(req, parent_ino, name, mode, credentials);
     tsk->run_mkdir();
 }
 
@@ -1461,7 +1542,7 @@ bool nfs_client::silly_rename(
     struct nfs_inode *parent_inode = get_nfs_inode_from_ino(parent_ino);
     // Inode of the file being silly renamed.
     int lookup_status = -1;
-    struct nfs_inode *inode = parent_inode->lookup(name, &lookup_status);
+    struct nfs_inode *inode = parent_inode->lookup(name, &lookup_status, req);
     /*
      * Is this silly rename called to silly rename an outgoing file in a
      * rename workflow as opposed to silly renaming a to-be-unlinked file.
@@ -1566,22 +1647,26 @@ void nfs_client::unlink(
     fuse_req_t req,
     fuse_ino_t parent_ino,
     const char* name,
-    bool for_silly_rename)
+    bool for_silly_rename,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_UNLINK);
 
-    tsk->init_unlink(req, parent_ino, name, for_silly_rename);
+    tsk->init_unlink(req, parent_ino, name, for_silly_rename, credentials);
     tsk->run_unlink();
 }
 
 void nfs_client::rmdir(
     fuse_req_t req,
     fuse_ino_t parent_ino,
-    const char* name)
+    const char* name,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_RMDIR);
+    tsk->init_rmdir(req, parent_ino, name, credentials);
     struct nfs_inode *parent_inode = get_nfs_inode_from_ino(parent_ino);
-    struct nfs_inode *inode = parent_inode->lookup(name);
+    struct nfs_inode *inode = parent_inode->lookup(
+        name, nullptr, req, &tsk->rpc_api->caller_credentials);
 
     if (parent_inode->has_dircache()) {
         parent_inode->get_dircache()->dnlc_remove(name);
@@ -1592,7 +1677,6 @@ void nfs_client::rmdir(
         inode->invalidate_attribute_cache();
     }
 
-    tsk->init_rmdir(req, parent_ino, name);
     tsk->run_rmdir();
 }
 
@@ -1600,11 +1684,12 @@ void nfs_client::symlink(
     fuse_req_t req,
     const char* link,
     fuse_ino_t parent_ino,
-    const char* name)
+    const char* name,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_SYMLINK);
 
-    tsk->init_symlink(req, link, parent_ino, name);
+    tsk->init_symlink(req, link, parent_ino, name, credentials);
     tsk->run_symlink();
 }
 
@@ -1623,7 +1708,8 @@ void nfs_client::rename(
     bool silly_rename,
     fuse_ino_t silly_rename_ino,
     fuse_ino_t oldparent_ino,
-    const char *old_name)
+    const char *old_name,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_RENAME);
     struct nfs_inode *parent_inode = get_nfs_inode_from_ino(parent_ino);
@@ -1651,17 +1737,19 @@ void nfs_client::rename(
     }
 
     tsk->init_rename(req, parent_ino, name, newparent_ino, new_name,
-                     silly_rename, silly_rename_ino, oldparent_ino, old_name);
+                     silly_rename, silly_rename_ino, oldparent_ino, old_name,
+                     credentials);
     tsk->run_rename();
 }
 
 void nfs_client::readlink(
     fuse_req_t req,
-    fuse_ino_t ino)
+    fuse_ino_t ino,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_READLINK);
 
-    tsk->init_readlink(req, ino);
+    tsk->init_readlink(req, ino, credentials);
     tsk->run_readlink();
 }
 
@@ -1670,7 +1758,8 @@ void nfs_client::setattr(
     fuse_ino_t ino,
     const struct stat* attr,
     int to_set,
-    struct fuse_file_info* file)
+    struct fuse_file_info* file,
+    const auth_unix_credential_snapshot *credentials)
 {
     struct nfs_inode *inode = get_nfs_inode_from_ino(ino);
 
@@ -1693,7 +1782,7 @@ void nfs_client::setattr(
 
     struct rpc_task *tsk = rpc_task_helper->alloc_rpc_task(FUSE_SETATTR);
 
-    tsk->init_setattr(req, ino, attr, to_set, file);
+    tsk->init_setattr(req, ino, attr, to_set, file, credentials);
     tsk->run_setattr();
 }
 
@@ -1793,7 +1882,7 @@ void nfs_client::read(
      * to the server even while application read causes us to block.
      */
     [[maybe_unused]] const int num_ra =
-        inode->get_rastate()->issue_readaheads();
+        inode->get_rastate()->issue_readaheads(*tsk);
 
     AZLogDebug("[{}] {} readaheads issued for client read offset: {} size: {}",
                ino, num_ra, off, size);
@@ -1825,6 +1914,7 @@ void nfs_client::jukebox_flush(struct api_task_info *rpc_api)
         get_rpc_task_helper()->alloc_rpc_task(FUSE_FLUSH);
     commit_task->init_flush(nullptr /* fuse_req */,
                             rpc_api->flush_task.get_ino());
+    commit_task->inherit_caller_credentials(*rpc_api);
     commit_task->rpc_api->pvt = rpc_api->pvt;
     rpc_api->pvt = nullptr;
 
@@ -1854,6 +1944,7 @@ void nfs_client::jukebox_write(struct api_task_info *rpc_api)
     struct rpc_task *write_task =
         get_rpc_task_helper()->alloc_rpc_task(FUSE_WRITE);
     write_task->init_write_be(rpc_api->write_task.get_ino());
+    write_task->inherit_caller_credentials(*rpc_api);
 
     // Any new task should start fresh as a parent task.
     assert(write_task->rpc_api->parent_task == nullptr);
@@ -1892,7 +1983,8 @@ void nfs_client::jukebox_write(struct api_task_info *rpc_api)
         // At least this child task has not completed.
         assert(rpc_api->parent_task->num_ongoing_backend_writes > 0);
 
-        write_task->rpc_api->parent_task = rpc_api->parent_task;
+        write_task->set_parent_task(rpc_api->parent_task);
+        write_task->inherit_caller_credentials(*rpc_api);
     }
 
     write_task->issue_write_rpc();
@@ -1925,7 +2017,7 @@ void nfs_client::jukebox_read(struct api_task_info *rpc_api)
     // At least this child task has not completed.
     assert(rpc_api->parent_task->num_ongoing_backend_reads > 0);
 
-    child_tsk->rpc_api->parent_task = rpc_api->parent_task;
+    child_tsk->set_parent_task(rpc_api->parent_task);
 
     [[maybe_unused]]  const struct rpc_task *const parent_task =
         child_tsk->rpc_api->parent_task;
@@ -2351,8 +2443,12 @@ try_again:
         if (task) {
             task->get_stats().on_rpc_issue();
         }
-        if ((pdu = rpc_nfs3_getattr_task(rpc, getattr_sync_callback,
-                                         &args, ctx)) == NULL) {
+        pdu = issue_rpc_with_service_credentials(
+            nfs_context, [&](struct rpc_context *locked_rpc) {
+                return rpc_nfs3_getattr_task(
+                    locked_rpc, getattr_sync_callback, &args, ctx);
+            });
+        if (pdu == NULL) {
             if (task) {
                 task->get_stats().on_rpc_cancel();
             }
