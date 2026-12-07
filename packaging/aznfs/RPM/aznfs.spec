@@ -5,14 +5,14 @@ Summary: Mount helper program for Azure Blob NFS mounts, providing a secure comm
 License: MIT
 URL: https://github.com/Azure/AZNFS-mount/blob/main/README.md
 %if 0%{?custom_stunnel}
-Requires: bash, PROCPS_PACKAGE_NAME, conntrack-tools, iptables, bind-utils, iproute, util-linux, nfs-utils, NETCAT_PACKAGE_NAME, newt, net-tools, binutils, kernel-headers, openssl, openssl-devel, gcc, make, wget, logrotate
+Requires: bash, PROCPS_PACKAGE_NAME, conntrack-tools, iptables, bind-utils, iproute, util-linux, nfs-utils, NETCAT_PACKAGE_NAME, net-tools, binutils, kernel-headers, openssl, openssl-devel, gcc, make, wget, logrotate
 Recommends: build-essential
 
 %elif 0%{?azurelinux_build}
-Requires: bash, PROCPS_PACKAGE_NAME, conntrack-tools, iptables, bind-utils, iproute, util-linux, nfs-utils, NETCAT_PACKAGE_NAME, newt, stunnel, net-tools, jemalloc, libasan, fuse3, logrotate
+Requires: bash, PROCPS_PACKAGE_NAME, conntrack-tools, iptables, bind-utils, iproute, util-linux, nfs-utils, NETCAT_PACKAGE_NAME, stunnel, net-tools, jemalloc, libasan, fuse3, logrotate
 
 %else
-Requires: bash, PROCPS_PACKAGE_NAME, conntrack-tools, iptables, bind-utils, iproute, util-linux, nfs-utils, NETCAT_PACKAGE_NAME, newt, stunnel, net-tools, logrotate
+Requires: bash, PROCPS_PACKAGE_NAME, conntrack-tools, iptables, bind-utils, iproute, util-linux, nfs-utils, NETCAT_PACKAGE_NAME, stunnel, net-tools, logrotate
 %endif
 
 #
@@ -254,53 +254,6 @@ fi
 
 FLAG_FILE="/tmp/.update_in_progress_from_watchdog.flag"
 CONFIG_FILE="/opt/microsoft/aznfs/data/config"
-AUTO_UPDATE_AZNFS="false"
-
-parse_user_config()
-{
-    if [ ! -f "$CONFIG_FILE" ]; then
-        echo "[BUG] $CONFIG_FILE not found, proceeding with default values..."
-        return
-    fi
-
-    # Read the value of AUTO_UPDATE_AZNFS from the configuration file and convert to lowercase for easy comparison later.
-    AUTO_UPDATE_AZNFS=$(egrep -o '^AUTO_UPDATE_AZNFS[[:space:]]*=[[:space:]]*[^[:space:]]*' "$CONFIG_FILE" | tr -d '[:blank:]' | cut -d '=' -f2)
-    AUTO_UPDATE_AZNFS=${AUTO_UPDATE_AZNFS,,}
-}
-
-user_consent_for_auto_update()
-{
-    parse_user_config
-
-    if [ "$AUTO_UPDATE_AZNFS" == "true" ]; then
-        return
-    fi
-
-    sed -i '/AUTO_UPDATE_AZNFS/d' "$CONFIG_FILE"
-
-    if [ "$AZNFS_NONINTERACTIVE_INSTALL" == "1" ]; then
-        echo "AUTO_UPDATE_AZNFS=true" >> "$CONFIG_FILE"
-        return
-    fi
-
-    title="Enable auto update for AZNFS mount helper"
-    auto_update_prompt=$(cat << EOF
-    Stay up-to-date with the latest features, improvements, and security patches!
-
-    AUTO-UPDATE WILL JUST UPDATE THE MOUNT HELPER BINARY AND WILL NOT CAUSE ANY DISRUPTION TO MOUNTED SHARES.
-
-    We recommend enabling automatic updates for the best/seamless AZNFS experience.
-
-    You can turn off auto-update at any time from /opt/microsoft/aznfs/data/config.
-EOF
-)
-
-    if whiptail --title "$title" --yesno "$auto_update_prompt" 0 0 > /dev/tty; then
-        echo "AUTO_UPDATE_AZNFS=true" >> "$CONFIG_FILE"
-    else
-        echo "AUTO_UPDATE_AZNFS=false" >> "$CONFIG_FILE"
-    fi
-}
 
 # Set appropriate permissions.
 chmod 0755 /opt/microsoft/aznfs/
@@ -368,11 +321,8 @@ fi
 
 #
 # If it's an auto update triggered by aznfswatchdog, don't restart watchdog.
-# Additionally, ask user about auto update configuration.
 #
 if [ ! -f "$FLAG_FILE" ]; then
-        user_consent_for_auto_update
-
 		# Wanted by watchdog service
 		systemctl enable nfs-client.target
 

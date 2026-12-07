@@ -64,26 +64,15 @@ AZNFS is supported on following Linux distros:
 
 ## Auto Update
 
-- Upon running the installation command, you will be prompted to configure automatic updates for AZNFS. Enabling automatic updates ensures that you 
-  stay current with the latest features, improvements, and security patches, providing you with the best and most seamless AZNFS experience.
+AZNFS automatic updates are disabled by default. To opt in, set `AUTO_UPDATE_AZNFS=true` in
+`/opt/microsoft/aznfs/data/config`. Set it to `false` to disable updates again. Package upgrades preserve your setting.
 
 > [!NOTE]
-> 1. You can also turn off/on auto-update at any time by changing the value of AUTO_UPDATE_AZNFS to false/true respectively in `/opt/microsoft/aznfs/data/config`.
-> 2. Existing mounts will not be effected by auto update.
+> Existing mounts are not affected by auto-update.
 
 ## Non-Interactive Installation
-- If your setup requires a noninteractive install, set the following environment variables before installing AZNFS:
-  
-  For all distros, you can use:
-  ```
-	export AZNFS_NONINTERACTIVE_INSTALL=1
-	```
-  For DEBIAN based distos, you can additionally use:
-  ```
-	export DEBIAN_FRONTEND=noninteractive
-	```
-> [!NOTE]
-> Installing noninteractively will set `AUTO_UPDATE_AZNFS=true` by default.
+
+The package does not prompt about auto-update. Non-interactive installs use the same default and do not opt in.
 
 ## Usage Instructions
 
