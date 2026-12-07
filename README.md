@@ -113,6 +113,18 @@ AZNFS is supported on following Linux distros:
 	```
 	sudo mount -t aznfs -o vers=4.1,notls,clean <account-name>.file.core.windows.net:/<account-name>/<container-name> /mountpoint
 	```
+### Account migration (NFSv4)
+- When Azure moves a storage account to another storage cluster, `aznfswatchdogv4` can move the connection of NFSv4
+  mounts through the public endpoint to the new cluster, so that open files and locks are kept: the NFS client reclaims
+  them there. This is off by default, to turn it on set `AZNFS_ACCOUNT_MIGRATION=true` in
+  `/opt/microsoft/aznfs/data/config` and restart the NFSv4 watchdog (`sudo systemctl restart aznfswatchdogv4`).
+- It follows the migration through a virtual control file that the server provides in the root of each share, so it needs
+  a mount of the share root (`/<account-name>/<container-name>`). Mounts of only subdirectories are not moved, they use the
+  new cluster after they are remounted.
+- Mounts through a private endpoint are not touched, the private endpoint IP stays the same.
+- A connection is not moved while it is shared with mounts of other storage accounts (TLS mounts of accounts with the same
+  IP, or accounts the NFS client shares a connection between), or while the host already has mounts on the new cluster.
+  These mounts use the new cluster after they are remounted.
 ### Logs:
 - NFSv4 (Azure Files) logs go to syslog by default:
   - Mount helper and `aznfswatchdogv4`: `journalctl -t aznfs`, lines start with `[v4]`

@@ -12,9 +12,47 @@
 mtime_mountmap=0
 mtime_mountmap_notls=0
 NFSFS_SERVERS_FILE="/proc/fs/nfsfs/servers"
+NFSFS_VOLUMES_FILE="/proc/fs/nfsfs/volumes"
+MOUNTINFO_FILE="/proc/self/mountinfo"
 
 # How often to probe the storage IP for reachability (seconds).
 HEALTH_CHECK_FREQUENCY=60
+
+#
+# Account migration (LLAM) of public endpoint mounts, see process_account_migration().
+# Set AZNFS_ACCOUNT_MIGRATION=true in /opt/microsoft/aznfs/data/config to turn it on.
+# It needs the storage service to accept the reclaim of migrated state from public
+# endpoint clients, until then it is off by default.
+#
+LLAM_CONTROL_FILE_BASENAME="AZNFSCtrl.txt"
+
+#
+# LLAM stages published in the control file.
+# 2-5: AccountMigrationSetup, BeginMigrate, PollForMetadataCompletion, FinalizeMigrate.
+# 6-8, 15, 14: ShortTermCleanup up to data completion, the destination is Live and
+#              Redirected, so it accepts reclaims of the migrated state. Private
+#              endpoint clients are disconnected from the source at this point.
+# 9-10 (LongTermCleanup) clear Redirected on the destination, 11-13 (abort) and 16
+# (precheck) never move a mount.
+#
+LLAM_ACTIVE_STAGES=" 2 3 4 5 "
+LLAM_SWITCH_STAGES=" 6 7 8 14 15 "
+
+LLAM_POLL_INTERVAL_IDLE=60          # No migration in progress.
+LLAM_POLL_INTERVAL_ACTIVE=10        # Migration in progress, mount not moved yet.
+LLAM_POLL_INTERVAL_UNAVAILABLE=300  # Control file not served, f.e. the server has it off.
+LLAM_POLL_TIMEOUT=10                # One control file read.
+LLAM_RESULT_MAX_AGE=30              # Only act on control file reads this recent.
+LLAM_SETTLE_SECS=60                 # No ZRS failover right after moving a mount.
+
+declare -A llam_poll_pid        # account -> pid of the running control file read
+declare -A llam_poll_start      # account -> epoch that read started
+declare -A llam_next_poll       # account -> epoch of the next read
+declare -A llam_active          # account -> 1 while its migration is in progress
+declare -A llam_evaluated       # connection|account -> epoch of the read last acted on
+declare -A llam_last_note       # key -> last message logged for it
+declare -A llam_pin_old         # pin key -> storage IP the mount was moved away from
+declare -A llam_pin_epoch       # pin key -> epoch the mount was moved
 
 #
 # Check conntrack entries for NFSv4 non-TLS DNAT mounts (port 2049).
@@ -74,10 +112,32 @@ reconcile_conntrack_v4()
 #
 # Failover a TLS stunnel connection to a new backend IP.
 # Creates new stunnel conf/log/pid files with the new IP, restarts stunnel
-# on the same port, cleans up old files, and updates MOUNTMAPv4.
+# on the same port, updates MOUNTMAPv4 and then removes the old files. If the
+# new stunnel does not come up, the old one is restarted.
 # Must be called with MOUNTMAPv4 NOT locked (this function acquires the lock).
 #
 failover_stunnel()
+{
+    local ret
+
+    # Lock MOUNTMAPv4 for the entire failover operation so the watchdog's
+    # checksum tamper detection doesn't race with our config update.
+    exec {fd_fo}<$MOUNTMAPv4
+    flock -e $fd_fo
+
+    failover_stunnel_locked "$@"
+    ret=$?
+
+    flock -u $fd_fo
+    exec {fd_fo}<&-
+
+    return $ret
+}
+
+#
+# failover_stunnel() with MOUNTMAPv4 locked by the caller.
+#
+failover_stunnel_locked()
 {
     local l_host=$1
     local l_ip=$2
@@ -89,7 +149,8 @@ failover_stunnel()
     local new_ip=$8
 
     local old_ip=$l_ip
-    local accept_port=$(cat $l_conf | grep accept | cut -d ':' -f 2)
+    local accept_port
+    local orphan_pid
 
     # Derive directories and new file paths from the old paths.
     local stunnel_dir=$(dirname $l_conf)
@@ -97,22 +158,55 @@ failover_stunnel()
     local new_conf="$stunnel_dir/stunnel_${new_ip}.conf"
     local new_log="$stunnel_log_dir/stunnel_${new_ip}.log"
     local new_pid="$STUNNELPIDDIR/stunnel_${new_ip}.pid"
+    local new_checksum
+    local new_entry
 
+    #
+    # The mount helper may have changed the entry since the caller read it,
+    # f.e. for a new mount on this stunnel. Try again on a later pass.
+    #
+    if ! grep -qxF -- "$old_line" $MOUNTMAPv4 ||
+       [ "$(cksum $l_conf 2>/dev/null | awk '{print $1}')" != "$l_checksumhash" ]; then
+        wecho "Stunnel entry for $l_host [$old_ip] changed, not failing over to $new_ip now."
+        return 1
+    fi
+
+    accept_port=$(cat $l_conf | grep accept | cut -d ':' -f 2)
     pecho "Stunnel failover for $l_host: $old_ip -> $new_ip (port $accept_port)"
 
-    # Lock MOUNTMAPv4 for the entire failover operation so the watchdog's
-    # checksum tamper detection doesn't race with our config update.
-    exec {fd_fo}<$MOUNTMAPv4
-    flock -e $fd_fo
+    # The mount helper finds the stunnel to an IP by this name.
+    if [ -e "$new_conf" ] && grep -qF "${new_conf};" $MOUNTMAPv4; then
+        eecho "There is a stunnel to $new_ip already, cannot failover $l_host to it!"
+        return 1
+    fi
 
-    # Step 1: Create new stunnel conf with updated connect, pid, and output paths.
-    chattr -f -i $l_conf
+    #
+    # A stunnel may still run from a leftover of an interrupted failover. One
+    # started with the destination's conf that listens on our accept port was
+    # left by an interrupted failover of this mount and is replaced below, any
+    # other one is never taken over. Older ss versions print "<pid>," instead
+    # of "pid=<pid>,".
+    #
+    orphan_pid=$(cat $new_pid 2>/dev/null)
+    if stunnel_pid_running "$orphan_pid"; then
+        if ! stunnel_pid_running "$orphan_pid" $new_conf ||
+           ! ss -ltnp src "$LOCALHOST:$accept_port" 2>/dev/null | grep -qE "[=,]${orphan_pid},"; then
+            eecho "There is a stunnel to $new_ip running already, cannot failover $l_host to it!"
+            return 1
+        fi
+    else
+        orphan_pid=""
+    fi
+
+    # Step 1: Create new stunnel conf, keep the old one to roll back to.
+    if [ -e "$new_conf" ]; then
+        # Leftover of an interrupted failover or cleanup.
+        chattr -f -i $new_conf
+        rm -f $new_conf
+    fi
     cp $l_conf $new_conf
     if [ $? -ne 0 ]; then
         eecho "Failed to create new stunnel conf $new_conf!"
-        chattr -f +i $l_conf
-        flock -u $fd_fo
-        exec {fd_fo}<&-
         return 1
     fi
 
@@ -123,35 +217,42 @@ failover_stunnel()
     sed -i "s/\[${old_ip}\]/[${new_ip}]/" $new_conf
     chattr -f +i $new_conf
 
-    # Step 2: Kill old stunnel process and clean up old files.
-    cleanup_stunnel_files $l_conf $l_log $l_pid
+    #
+    # Step 2: Stop the stunnel that holds the accept port, the old one or the
+    # one left by an interrupted failover. The kernel is connected to the
+    # accept port, so the new stunnel has to bind the same port and both cannot
+    # run at once.
+    #
+    if [ -n "$orphan_pid" ] && ! stop_stunnel_pid "$orphan_pid" $new_conf; then
+        return 1
+    fi
+    rm -f $new_pid
+
+    # Only the stunnel started with the old conf, its pid may have been reused.
+    if ! stop_stunnel $l_pid $l_conf; then
+        chattr -f -i $new_conf
+        rm -f $new_conf
+        # In case it is gone after all.
+        start_stunnel $l_conf $accept_port > /dev/null 2>&1
+        return 1
+    fi
 
     # Step 3: Start new stunnel (creates new pid and log files automatically).
-    local stunnel_status=$(stunnel $new_conf 2>&1)
-    if [ -n "$stunnel_status" ]; then
-        local is_binding_error=$(echo $stunnel_status | grep "$LOCALHOST:$accept_port: Address already in use")
-        if [ -n "$is_binding_error" ]; then
-            sleep 1
-            stunnel_status=$(stunnel $new_conf 2>&1)
-            if [ -n "$stunnel_status" ]; then
-                eecho "Failed to restart stunnel on port $accept_port after failover: $stunnel_status"
-                flock -u $fd_fo
-                exec {fd_fo}<&-
-                return 1
-            fi
-        else
-            eecho "Failed to start stunnel after failover: $stunnel_status"
-            flock -u $fd_fo
-            exec {fd_fo}<&-
-            return 1
-        fi
+    if ! start_stunnel $new_conf $accept_port; then
+        eecho "Failed to start stunnel for $new_ip, restarting it for $old_ip!"
+        rollback_stunnel_failover $l_conf $new_conf $new_log $new_pid $accept_port
+        return 1
     fi
 
     # Step 4: Recompute checksum and update MOUNTMAPv4 with new IP, new file paths, and new checksum.
-    local new_checksum=$(cksum $new_conf | awk '{print $1}')
+    new_checksum=$(cksum $new_conf | awk '{print $1}')
 
-    # Build the new mountmap entry.
-    local new_entry="${l_host};${new_ip};${new_conf};${new_log};${new_pid};${new_checksum};mounted;0"
+    # Build the new mountmap entry, entries without hostname keep their format.
+    if [ -n "$l_host" ]; then
+        new_entry="${l_host};${new_ip};${new_conf};${new_log};${new_pid};${new_checksum};mounted;0"
+    else
+        new_entry="${new_ip};${new_conf};${new_log};${new_pid};${new_checksum};mounted;0"
+    fi
 
     chattr -f -i $MOUNTMAPv4
     # Replace the entire old entry line (matched by old conf path) with the new entry.
@@ -167,19 +268,145 @@ failover_stunnel()
     fi
     chattr -f +i $MOUNTMAPv4
 
+    if [ $ret -ne 0 ]; then
+        eecho "Failed to update MOUNTMAPv4 after stunnel failover, restarting stunnel for $old_ip!"
+        rollback_stunnel_failover $l_conf $new_conf $new_log $new_pid $accept_port
+    else
+        # The old stunnel is stopped, remove its files.
+        rm -f $l_log $l_pid
+        chattr -f -i $l_conf
+        rm -f $l_conf
+    fi
+
     # Update mtime so the main loop knows we changed it.
     mtime_mountmap=$(stat -c%Y $MOUNTMAPv4)
 
-    flock -u $fd_fo
-    exec {fd_fo}<&-
-
     if [ $ret -ne 0 ]; then
-        eecho "Failed to update MOUNTMAPv4 after stunnel failover!"
         return 1
     fi
 
     pecho "Stunnel failover complete for $l_host: $old_ip -> $new_ip"
     return 0
+}
+
+#
+# Is pid a running stunnel process? A stale pid file may hold a pid reused by
+# another process, or a zombie that nobody reaps (f.e. in a container). If a
+# conf is given, the process must have been started with it ("stunnel <conf>").
+#
+stunnel_pid_running()
+{
+    local pid=$1
+    local l_conf=$2
+    local stat
+    local comm
+
+    if ! [[ "$pid" =~ ^[0-9]+$ ]] || [ "$pid" -le 1 ]; then
+        return 1
+    fi
+
+    # "<pid> (<comm>) <state> ...", comm may contain spaces and parentheses.
+    stat=$(cat /proc/$pid/stat 2>/dev/null)
+    comm=${stat#*(}
+    comm=${comm%)*}
+    stat=${stat##*) }
+    if [[ "$comm" != stunnel* ]] || [ -z "$stat" ] || [ "${stat:0:1}" == "Z" ]; then
+        return 1
+    fi
+
+    if [ -n "$l_conf" ] && ! cat /proc/$pid/cmdline 2>/dev/null | tr '\0' '\n' | grep -qxF -- "$l_conf"; then
+        return 1
+    fi
+    return 0
+}
+
+#
+# Kill the stunnel process of the given pid file (started with the given conf,
+# if any) and wait for it to exit, so that its accept port can be bound again.
+# Fails if it does not exit.
+#
+stop_stunnel()
+{
+    stop_stunnel_pid "$(cat $1 2>/dev/null)" "$2"
+}
+
+#
+# stop_stunnel() for a pid that was read before.
+#
+stop_stunnel_pid()
+{
+    local pid=$1
+    local l_conf=$2
+    local i
+
+    if ! stunnel_pid_running "$pid" "$l_conf"; then
+        return 0
+    fi
+
+    kill -9 $pid 2>/dev/null
+    for ((i = 0; i < 50; i++)); do
+        if ! stunnel_pid_running "$pid" "$l_conf"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+
+    eecho "stunnel process $pid did not exit!"
+    return 1
+}
+
+#
+# Start stunnel with the given conf on the given accept port.
+#
+start_stunnel()
+{
+    local l_conf=$1
+    local accept_port=$2
+    local stunnel_status
+    local rc
+
+    stunnel_status=$(stunnel $l_conf 2>&1)
+    rc=$?
+    if [ $rc -ne 0 ] || [ -n "$stunnel_status" ]; then
+        local is_binding_error=$(echo $stunnel_status | grep "$LOCALHOST:$accept_port: Address already in use")
+        if [ -n "$is_binding_error" ]; then
+            sleep 1
+            stunnel_status=$(stunnel $l_conf 2>&1)
+            rc=$?
+        fi
+    fi
+
+    if [ $rc -ne 0 ] || [ -n "$stunnel_status" ]; then
+        eecho "Failed to start stunnel with ${l_conf} on port ${accept_port}: $stunnel_status"
+        return 1
+    fi
+    return 0
+}
+
+#
+# Undo a failover whose new stunnel did not come up or could not be recorded:
+# stop it if it runs anyway, remove its files and restart the old stunnel.
+#
+rollback_stunnel_failover()
+{
+    local l_conf=$1
+    local new_conf=$2
+    local new_log=$3
+    local new_pid=$4
+    local accept_port=$5
+
+    # It holds the accept port, keep its files to show what runs there.
+    if ! stop_stunnel $new_pid $new_conf; then
+        eecho "[FATAL] stunnel with ${new_conf} did not stop, cannot restart stunnel with ${l_conf}!"
+        return
+    fi
+
+    chattr -f -i $new_conf
+    rm -f $new_conf $new_log $new_pid
+
+    if ! start_stunnel $l_conf $accept_port; then
+        eecho "[FATAL] Failed to restart stunnel with ${l_conf}, will retry!"
+    fi
 }
 
 ip_to_hex()
@@ -488,6 +715,11 @@ process_nfsv4_notls_mounts()
         #
         # Layer 3: On failure, resolve DNS and failover to a healthy IP.
         #
+        if [ "$failure_detected" == "true" ] && llam_zrs_settling "nt:${l_ip}:${l_host}"; then
+            vecho "Ignoring failure for $l_host [$l_ip -> $l_nfsip], it was just moved for account migration."
+            failure_detected=false
+        fi
+
         if [ "$failure_detected" == "true" ]; then
             pecho "Failure detected for $l_host [$l_ip -> $l_nfsip], attempting failover..."
 
@@ -501,6 +733,11 @@ process_nfsv4_notls_mounts()
             if [ "$new_ip" == "$l_nfsip" ]; then
                 # DNS still returns the same (dead) IP, or it's the only one reachable.
                 wecho "No alternative IP found for $l_host (DNS returned same IP $l_nfsip)."
+                continue
+            fi
+
+            if llam_zrs_target_pinned "nt:${l_ip}:${l_host}" "$new_ip"; then
+                wecho "Not failing over $l_host to $new_ip, the account was migrated away from it."
                 continue
             fi
 
@@ -711,6 +948,11 @@ process_nfsv4_mounts()
                     fi
                 fi
 
+                if [ "$tls_failure_detected" == "true" ] && llam_zrs_settling "tls:${accept_port}:${l_host}"; then
+                    vecho "Ignoring failure for TLS mount $l_host [$l_ip], it was just moved for account migration."
+                    tls_failure_detected=false
+                fi
+
                 if [ "$tls_failure_detected" == "true" ]; then
                     pecho "TLS failure detected for $l_host [$l_ip], attempting stunnel failover..."
 
@@ -720,6 +962,8 @@ process_nfsv4_mounts()
                         eecho "Failed to resolve $l_host during TLS failover: $new_ip"
                     elif [ "$new_ip" == "$l_ip" ]; then
                         wecho "No alternative IP found for $l_host (DNS returned same IP $l_ip)."
+                    elif llam_zrs_target_pinned "tls:${accept_port}:${l_host}" "$new_ip"; then
+                        wecho "Not failing over TLS mount $l_host to $new_ip, the account was migrated away from it."
                     else
                         if failover_stunnel "$l_host" "$l_ip" "$l_conf" "$l_log" "$l_pid" "$l_checksumhash" "$line" "$new_ip"; then
                             # Force NFS client to reconnect through restarted stunnel.
@@ -740,6 +984,930 @@ process_nfsv4_mounts()
     fi
 }
 
+#
+# Account migration (LLAM) of public endpoint mounts.
+#
+# During a limitless account migration the source stamp publishes, through a
+# read-only virtual file at the share root, the migration stage and, once the
+# account is finalized on the source, the destination stamp IP:
+#
+#   <share root>/AZNFSCtrl.txt<crc>[.v<major>.<minor>.<patch>]
+#
+# <crc> is derived from the account name, see llam_account_crc(). The content
+# is UTF-16LE "<LLAM stage>;<destination IP>". Once the stage reaches
+# ShortTermCleanup the destination is Live and accepts reclaims of the
+# migrated state from public endpoint clients, so we move the mount's
+# connection (DNAT rule or stunnel) to the destination ourselves and reset the
+# local sockets. The NFS client then sees a restarted server and reclaims its
+# opens and locks there, the same way private endpoint clients do after the
+# source disconnects them. The server never sends MOVED to public endpoints.
+#
+
+#
+# Log msg only when it differs from the last message logged for key, so that
+# state seen on every pass is logged once.
+#
+llam_note()
+{
+    local key=$1
+    local level=$2
+    local msg=$3
+
+    if [ "${llam_last_note[$key]}" == "$msg" ]; then
+        return
+    fi
+    llam_last_note[$key]=$msg
+
+    if [ "$level" == "warn" ]; then
+        wecho "$msg"
+    elif [ "$level" == "error" ]; then
+        eecho "$msg"
+    else
+        pecho "$msg"
+    fi
+}
+
+#
+# Read AZNFS_ACCOUNT_MIGRATION from the config file, account migration is
+# handled only when it is set to true.
+#
+llam_read_config()
+{
+    local value
+
+    value=$(sed -n 's/^AZNFS_ACCOUNT_MIGRATION[[:space:]]*=[[:space:]]*//p' "$AZNFS_CONFIG_FILE" 2>/dev/null | tail -n1 | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/')
+
+    LLAM_ENABLED=false
+    if [ "${value,,}" == "true" ]; then
+        LLAM_ENABLED=true
+        pecho "Account migration handling is turned on (AZNFS_ACCOUNT_MIGRATION=true in ${AZNFS_CONFIG_FILE})."
+    elif [ -n "$value" ] && [ "${value,,}" != "false" ]; then
+        wecho "Invalid AZNFS_ACCOUNT_MIGRATION '${value}' in ${AZNFS_CONFIG_FILE}, must be true or false, using false!"
+    fi
+}
+
+#
+# The control file name carries the AZNFS version so that the server can tell
+# AZNFS clients apart. The server only accepts major and minor <= 999, patch
+# <= 9999, not 0.0.0, without leading zeros. Uses current_version from
+# log_version_info().
+#
+llam_init_version_suffix()
+{
+    local version="$current_version"
+
+    if [ "$AKS_USER" == "true" ]; then
+        version="$RELEASE_NUMBER_FOR_AKS"
+    fi
+
+    LLAM_VERSION_SUFFIX=""
+    if [[ "$version" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,4})([^0-9]|$) ]]; then
+        local major=$((10#${BASH_REMATCH[1]}))
+        local minor=$((10#${BASH_REMATCH[2]}))
+        local patch=$((10#${BASH_REMATCH[3]}))
+
+        if [ $((major + minor + patch)) -gt 0 ]; then
+            LLAM_VERSION_SUFFIX=".v${major}.${minor}.${patch}"
+        fi
+    fi
+}
+
+#
+# <crc> of the control file name, the server computes the same XOR fold of the
+# account name with the key "abc" (Nfs4SrvSessionGetAccountNameCrc32()).
+#
+llam_account_crc()
+{
+    local name=$1
+    local key="abc"
+    local acc=0
+    local i
+    local b
+    local kb
+
+    for ((i = 0; i < ${#name}; i++)); do
+        printf -v b '%d' "'${name:i:1}"
+        printf -v kb '%d' "'${key:i%3:1}"
+        acc=$(( acc ^ (((b ^ kb) & 0xFF) << ((i % 4) * 8)) ))
+    done
+
+    echo $(( acc & 0xFFFFFFFF ))
+}
+
+#
+# Destinations must be public addresses: the control file is served to every
+# client, and private endpoints never move.
+#
+llam_is_public_ipv4()
+{
+    local ip=$1
+
+    if ! is_valid_ipv4_address "$ip" || is_private_ip "$ip"; then
+        return 1
+    fi
+
+    # 0/8, loopback, link local, multicast and reserved.
+    if [[ "$ip" =~ ^(0|127|169\.254|22[4-9]|2[3-5][0-9])\. ]]; then
+        return 1
+    fi
+
+    # 100.64.0.0/10 (shared address space) can be used by VNets.
+    if [[ "$ip" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]; then
+        return 1
+    fi
+
+    return 0
+}
+
+#
+# Read the control file of account under its share root mount. Runs in the
+# background with a timeout, so that a hung mount never blocks the watchdog.
+# Each name is tried in turn while the server does not serve it (ENOENT), so
+# servers that do not know the versioned name are still read.
+# Writes "<epoch> <status> <content>" to the account's result file, status is
+# ok, noent (not served), timeout or error.
+#
+llam_read_control_file()
+{
+    local account=$1
+    local mountpoint=$2
+    shift 2
+    local res="$LLAM_STATE_DIR/${account}.res"
+    local raw="$LLAM_STATE_DIR/${account}.raw.$BASHPID"
+    local status="noent"
+    local content=""
+    local name
+    local err
+    local rc
+
+    for name in "$@"; do
+        err=$(LC_ALL=C timeout -s KILL $LLAM_POLL_TIMEOUT head -c 4096 -- "${mountpoint}/${name}" 2>&1 > "$raw")
+        rc=$?
+
+        if [ $rc -eq 0 ]; then
+            # UTF-16LE text, keep the ASCII characters only.
+            content=$(tr -d '\000' < "$raw" | LC_ALL=C tr -cd '0-9A-Za-z.;=:_-' | head -c 128)
+            status="ok"
+            break
+        elif [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+            status="timeout"
+            break
+        elif [[ "$err" != *"No such file"* ]]; then
+            content=$(head -n 1 <<< "$err" | LC_ALL=C tr -cd '[:print:]' | head -c 200)
+            status="error"
+            break
+        fi
+    done
+
+    rm -f "$raw"
+    echo "$(date +%s) $status $content" > "${res}.tmp.$BASHPID" && mv -f "${res}.tmp.$BASHPID" "$res"
+}
+
+#
+# Start reading the control file of account.
+#
+llam_start_poll()
+{
+    local account=$1
+    local mountpoint=$2
+    local name
+
+    name="${LLAM_CONTROL_FILE_BASENAME}$(llam_account_crc "$account")"
+
+    if [ -n "$LLAM_VERSION_SUFFIX" ]; then
+        llam_read_control_file "$account" "$mountpoint" "${name}${LLAM_VERSION_SUFFIX}" "$name" &
+    else
+        llam_read_control_file "$account" "$mountpoint" "$name" &
+    fi
+
+    llam_poll_pid[$account]=$!
+    llam_poll_start[$account]=$epoch_now
+}
+
+#
+# Is the control file read of account still running?
+#
+llam_poll_running()
+{
+    local account=$1
+    local pid=${llam_poll_pid[$account]}
+    local stat
+    local state
+    local ppid
+
+    if [ -z "$pid" ]; then
+        return 1
+    fi
+
+    # Only our child counts, pids get reused.
+    stat=$(cat /proc/$pid/stat 2>/dev/null)
+    stat=${stat##*) }
+    IFS=" " read -r state ppid _ <<< "$stat"
+    if [ "$ppid" == "$$" ] && [ -n "$state" ] && [ "$state" != "Z" ]; then
+        return 0
+    fi
+
+    unset "llam_poll_pid[$account]"
+    return 1
+}
+
+#
+# Load the last control file read of account into LLAM_RES_EPOCH,
+# LLAM_RES_STATUS, LLAM_RES_STAGE, LLAM_RES_IP and LLAM_RES_CONTENT.
+#
+llam_load_result()
+{
+    local account=$1
+
+    LLAM_RES_EPOCH=""
+    LLAM_RES_STATUS=""
+    LLAM_RES_STAGE=""
+    LLAM_RES_IP=""
+    LLAM_RES_CONTENT=""
+
+    if [ ! -f "$LLAM_STATE_DIR/${account}.res" ]; then
+        return 1
+    fi
+
+    IFS=" " read -r LLAM_RES_EPOCH LLAM_RES_STATUS LLAM_RES_CONTENT < "$LLAM_STATE_DIR/${account}.res"
+    if ! [[ "$LLAM_RES_EPOCH" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+
+    if [ "$LLAM_RES_STATUS" == "ok" ]; then
+        IFS=";" read -r LLAM_RES_STAGE LLAM_RES_IP _ <<< "$LLAM_RES_CONTENT"
+        if ! [[ "$LLAM_RES_STAGE" =~ ^[0-9]{1,3}$ ]]; then
+            LLAM_RES_STATUS="error"
+            LLAM_RES_CONTENT="unexpected content '$LLAM_RES_CONTENT'"
+        fi
+    fi
+    return 0
+}
+
+llam_pins_load()
+{
+    local key
+    local old_ip
+    local epoch
+
+    if [ ! -f "$LLAM_PINS_FILE" ]; then
+        return
+    fi
+
+    while IFS=" " read -r key old_ip epoch; do
+        if [[ "$key" =~ ^(nt|tls):[A-Za-z0-9.:_-]+$ ]] && is_valid_ipv4_address "$old_ip" && [[ "$epoch" =~ ^[0-9]+$ ]]; then
+            llam_pin_old[$key]=$old_ip
+            llam_pin_epoch[$key]=$epoch
+        fi
+    done < "$LLAM_PINS_FILE"
+}
+
+llam_pins_save()
+{
+    local key
+
+    for key in "${!llam_pin_old[@]}"; do
+        echo "$key ${llam_pin_old[$key]} ${llam_pin_epoch[$key]}"
+    done > "${LLAM_PINS_FILE}.tmp" && mv -f "${LLAM_PINS_FILE}.tmp" "$LLAM_PINS_FILE"
+}
+
+#
+# Right after a mount was moved for account migration its new connections can
+# show up as SYN_SENT/UNREPLIED for a moment, that is not a ZRS failure.
+#
+llam_zrs_settling()
+{
+    local key=$1
+    local epoch=${llam_pin_epoch[$key]}
+
+    [ -n "$epoch" ] && [ "$epoch_now" -lt $((epoch + LLAM_SETTLE_SECS)) ]
+}
+
+#
+# ZRS failover must not move a migrated mount back to the source, f.e. when
+# DNS still returns the source IP.
+#
+llam_zrs_target_pinned()
+{
+    local key=$1
+    local new_ip=$2
+
+    [ -n "${llam_pin_old[$key]}" ] && [ "${llam_pin_old[$key]}" == "$new_ip" ]
+}
+
+#
+# Move a non-TLS mount to new_ip: point the DNAT rule of its local proxy IP to
+# new_ip and abort the kernel's connections to the proxy IP, so that it
+# reconnects right away instead of waiting for a reset or a timeout.
+#
+llam_move_notls()
+{
+    local line=$1
+    local l_host=$2
+    local l_ip=$3
+    local new_ip=$4
+    local before
+    local after
+    local s
+
+    # The mount helper may have changed the entry since it was read.
+    if ! grep -qxF -- "$line" "$MOUNTMAPv4NOTLS"; then
+        wecho "Entry [$line] changed, not moving it to $new_ip now."
+        return 1
+    fi
+
+    before=$(ss -tne dst "$l_ip" dport = :2049 2>/dev/null | awk '$1 == "ESTAB" { for (i = 2; i <= NF; i++) if ($i ~ /^sk:/) print $i }')
+
+    if ! update_mountmap_entry "$MOUNTMAPv4NOTLS" "$line" "$l_host $l_ip $new_ip"; then
+        return 1
+    fi
+    mtime_mountmap_notls=$(stat -c%Y $MOUNTMAPv4NOTLS)
+
+    #
+    # Without SOCK_DESTROY support (f.e. RHEL 7) the old connections stay, the
+    # destination resets them on their next packet instead, as for other DNAT
+    # changes. The NFS client reconnects from the same port, so the sockets are
+    # told apart by their kernel address.
+    #
+    ss -K -tn dst "$l_ip" dport = :2049 > /dev/null 2>&1
+    after=" $(ss -tne dst "$l_ip" dport = :2049 2>/dev/null | awk '$1 == "ESTAB" { for (i = 2; i <= NF; i++) if ($i ~ /^sk:/) printf "%s ", $i }')"
+    for s in $before; do
+        if [[ "$after" == *" $s "* ]]; then
+            wecho "Could not abort the connections to $l_ip, they move to $new_ip when the destination resets them."
+            break
+        fi
+    done
+    return 0
+}
+
+#
+# Decode a mountpoint from /proc/self/mountinfo into LLAM_UNESCAPED, space,
+# tab, newline and backslash are escaped there as \ooo.
+#
+llam_unescape()
+{
+    LLAM_UNESCAPED=$1
+
+    if [[ "$LLAM_UNESCAPED" == *\\* ]]; then
+        LLAM_UNESCAPED=$(printf '%bx' "$(sed 's/\\\([0-7]\{3\}\)/\\0\1/g' <<< "$LLAM_UNESCAPED")")
+        LLAM_UNESCAPED=${LLAM_UNESCAPED%x}
+    fi
+}
+
+#
+# Print the given mountmap file, read under its lock.
+#
+llam_read_mountmap()
+{
+    local mountmap_file=$1
+
+    if [ ! -f "$mountmap_file" ]; then
+        return
+    fi
+
+    exec {fd_llam}<$mountmap_file
+    flock -e $fd_llam
+    cat $mountmap_file
+    flock -u $fd_llam
+    exec {fd_llam}<&-
+}
+
+#
+# Does this host have a connection made by AZNFS (also one still being made), a
+# mount or an NFS client on one of ips? Reads the files again instead of using
+# what this pass read before. MOUNTMAPv4 must be locked by the caller.
+#
+llam_host_on_ips()
+{
+    local ips=" $1 "
+    local line
+    local ip
+    local semicolons
+    local hex
+
+    while IFS=" " read -r _ _ ip _; do
+        if [ -n "$ip" ] && [[ "$ips" == *" $ip "* ]]; then
+            return 0
+        fi
+    done < <(llam_read_mountmap "$MOUNTMAPv4NOTLS")
+
+    while IFS= read -r line; do
+        semicolons=${line//[^;]/}
+        if [ ${#semicolons} -ge 7 ]; then
+            IFS=";" read -r _ ip _ <<< "$line"
+        else
+            IFS=";" read -r ip _ <<< "$line"
+        fi
+        if [ -n "$ip" ] && [[ "$ips" == *" $ip "* ]]; then
+            return 0
+        fi
+    done < <(cat "$MOUNTMAPv4" 2>/dev/null)
+
+    for ip in $1; do
+        hex=$(ip_to_hex "$ip") || continue
+        if cat "$NFSFS_SERVERS_FILE" "$NFSFS_VOLUMES_FILE" 2>/dev/null |
+           awk -v h="$hex" '$1 == "v4" && tolower($2) == h { f = 1 } END { exit !f }'; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+#
+# Act on the control file of account, whose mounts use the connection key.
+# accounts are all accounts using that connection.
+#
+llam_handle_account()
+{
+    local key=$1
+    local account=$2
+    local accounts=$3
+    local cur_ip=${tr_ip[$key]}
+    local stage
+    local new_ip
+    local interval
+    local other
+    local host_label
+    local row
+    local dns_ips
+    local dest_ips
+    local dest_ip
+    local ip_hex
+    local dev
+    local rc
+
+    if ! llam_load_result "$account"; then
+        return
+    fi
+    stage=$LLAM_RES_STAGE
+    new_ip=$LLAM_RES_IP
+
+    #
+    # Poll faster while a migration is in progress.
+    #
+    if [ "$LLAM_RES_STATUS" == "ok" ]; then
+        if [[ "$LLAM_ACTIVE_STAGES" == *" $stage "* ]] ||
+           [[ "$LLAM_SWITCH_STAGES" == *" $stage "* && -n "$new_ip" && "$new_ip" != "$cur_ip" ]]; then
+            llam_active[$account]=1
+        else
+            unset "llam_active[$account]"
+        fi
+    fi
+
+    if [ -n "${llam_active[$account]}" ]; then
+        interval=$LLAM_POLL_INTERVAL_ACTIVE
+    elif [ "$LLAM_RES_STATUS" == "noent" ]; then
+        interval=$LLAM_POLL_INTERVAL_UNAVAILABLE
+    else
+        interval=$LLAM_POLL_INTERVAL_IDLE
+    fi
+    llam_next_poll[$account]=$((LLAM_RES_EPOCH + interval))
+
+    if [ "$LLAM_RES_STATUS" == "error" ]; then
+        llam_note "read:$account" warn "Reading the control file of account $account failed: $LLAM_RES_CONTENT"
+        return
+    elif [ "$LLAM_RES_STATUS" == "timeout" ]; then
+        llam_note "read:$account" warn "Reading the control file of account $account timed out."
+        return
+    elif [ "$LLAM_RES_STATUS" != "ok" ]; then
+        return
+    fi
+    unset "llam_last_note[read:$account]"
+
+    # A newer read is in flight, act on that one.
+    if llam_poll_running "$account"; then
+        return
+    fi
+
+    # Decide once per read, every pass sees the same read until the next one.
+    if [ "${llam_evaluated["$key|$account"]}" == "$LLAM_RES_EPOCH" ]; then
+        return
+    fi
+    llam_evaluated["$key|$account"]=$LLAM_RES_EPOCH
+
+    if [[ "$LLAM_ACTIVE_STAGES" == *" $stage "* ]]; then
+        llam_note "acct:$account" info "Account $account is being migrated (stage $stage)."
+        return
+    fi
+
+    if [[ "$LLAM_SWITCH_STAGES" != *" $stage "* ]] || [ -z "$new_ip" ] || [ "$new_ip" == "$cur_ip" ]; then
+        return
+    fi
+
+    if ! llam_is_public_ipv4 "$new_ip"; then
+        llam_note "acct:$account" error "Account $account: ignoring invalid migration destination '$new_ip'!"
+        return
+    fi
+
+    # Never act on an old read, f.e. from before the account moved back.
+    if [ $((epoch_now - LLAM_RES_EPOCH)) -gt $LLAM_RESULT_MAX_AGE ]; then
+        return
+    fi
+
+    # Entries made by older AZNFS versions have no hostname to check DNS with.
+    if [ -z "${tr_host[$key]}" ]; then
+        llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but its connection [$key] was made by an older AZNFS version, it stays on $cur_ip until remounted!"
+        return
+    fi
+
+    #
+    # The NFS client shares one connection (and the server one client) between
+    # all accounts of a stamp that it can trunk, moving it would move them all.
+    #
+    if [ "$accounts" != "$account" ] || [ -n "${tr_foreign[$key]}" ] || [ -n "${tr_dup[$key]}" ]; then
+        llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but its connection [$key] is shared with other mounts [$accounts], it stays on $cur_ip!"
+        return
+    fi
+
+    #
+    # A TLS stunnel serves all accounts with the same IP and keeps the hostname
+    # of the first one, which may be unmounted by now.
+    #
+    host_label=${tr_host[$key]%%.*}
+    if [ "${tr_kind[$key]}" == "tls" ] && [ "${host_label,,}" != "$account" ]; then
+        llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but its connection [$key] was set up for ${tr_host[$key]}, it stays on $cur_ip until remounted!"
+        return
+    fi
+
+    #
+    # A mount on this stunnel may be in progress until the deadline the mount
+    # helper set, also when another attempt on it already marked the entry
+    # mounted or failed. Try again later.
+    #
+    if [[ "${tr_timeout[$key]}" =~ ^[0-9]+$ ]] && [ "${tr_timeout[$key]}" -ge "$epoch_now" ]; then
+        llam_note "acct:$account" info "Account $account was migrated to $new_ip, it stays on $cur_ip while a mount on its connection [$key] may be in progress."
+        return
+    fi
+
+    #
+    # The account's name must not resolve to the current IP anymore. Public
+    # endpoint DNS points to the destination by ShortTermCleanup, while private
+    # endpoint DNS keeps pointing to the private endpoint, also when its IP is
+    # not in a private range.
+    #
+    dest_ips=" $new_ip "
+    dns_ips=" $(host -4 -t A -W 3 "${tr_host[$key]}" 2>/dev/null | awk '/ has address / { printf "%s ", $4 }')"
+    if [ "$dns_ips" == " " ]; then
+        llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but ${tr_host[$key]} does not resolve, it stays on $cur_ip for now!"
+        return
+    fi
+    if [[ "$dns_ips" == *" $cur_ip "* ]]; then
+        llam_note "acct:$account" info "Account $account was migrated to $new_ip, it stays on $cur_ip while ${tr_host[$key]} resolves to it."
+        return
+    fi
+    if [[ "$dns_ips" != *" $new_ip "* ]]; then
+        vecho "Account $account: ${tr_host[$key]} resolves to [${dns_ips}], the destination published is $new_ip."
+    fi
+    dest_ips="${dest_ips}${dns_ips# }"
+
+    #
+    # If this host already has a client on the destination (f.e. a mount of
+    # another account there), the destination would join that client, which
+    # has completed its reclaim, and refuse ours with NO_GRACE, losing the locks.
+    #
+    for row in "${rows[@]}"; do
+        other=${row%% *}
+        if [ "$other" != "$key" ] && [[ "$dest_ips" == *" ${row#* } "* ]]; then
+            llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but this host already has a connection to it [$other], it stays on $cur_ip!"
+            return
+        fi
+    done
+    for dest_ip in $dest_ips; do
+        ip_hex=$(ip_to_hex "$dest_ip") || continue
+        if [ -n "${srv_hex[$ip_hex]}" ]; then
+            llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but this host already has a mount on it, it stays on $cur_ip!"
+            return
+        fi
+        for dev in "${!vol_server[@]}"; do
+            if [ "${vol_server[$dev]}" == "$ip_hex" ]; then
+                llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but this host already has a mount on it, it stays on $cur_ip!"
+                return
+            fi
+        done
+    done
+
+    if ! is_ip_port_reachable "$new_ip" 2049; then
+        llam_note "acct:$account" warn "Account $account was migrated to $new_ip, which is not reachable on port 2049, it stays on $cur_ip for now!"
+        return
+    fi
+
+    #
+    # Check again and move while holding the MOUNTMAPv4 lock: the mount helper
+    # holds it while it mounts without TLS and while it adds a TLS entry, so no
+    # such mount starts in between. If it is held, a mount is in progress, try
+    # again later.
+    #
+    exec {fd_llam_mv}<$MOUNTMAPv4
+    if ! flock -n -e $fd_llam_mv; then
+        exec {fd_llam_mv}<&-
+        llam_note "acct:$account" info "Account $account was migrated to $new_ip, it stays on $cur_ip while a mount is in progress."
+        return
+    fi
+
+    if llam_host_on_ips "$dest_ips"; then
+        flock -u $fd_llam_mv
+        exec {fd_llam_mv}<&-
+        llam_note "acct:$account" warn "Account $account was migrated to $new_ip, but this host has just made a connection or mount to it, it stays on $cur_ip!"
+        return
+    fi
+
+    llam_note "acct:$account" info "Account $account was migrated (stage $stage), moving its connection [$key] from $cur_ip to $new_ip."
+
+    if [ "${tr_kind[$key]}" == "notls" ]; then
+        llam_move_notls "${tr_line[$key]}" "${tr_host[$key]}" "${key#nt:}" "$new_ip"
+    else
+        failover_stunnel_locked "${tr_host[$key]}" "$cur_ip" "${tr_conf[$key]}" "${tr_log[$key]}" "${tr_pid[$key]}" "${tr_cksum[$key]}" "${tr_line[$key]}" "$new_ip"
+    fi
+    rc=$?
+
+    flock -u $fd_llam_mv
+    exec {fd_llam_mv}<&-
+
+    if [ $rc -ne 0 ]; then
+        eecho "Failed to move connection [$key] of account $account to $new_ip, will retry!"
+        return
+    fi
+
+    llam_pin_old[${tr_pinkey[$key]}]=$cur_ip
+    llam_pin_epoch[${tr_pinkey[$key]}]=$epoch_now
+    llam_pins_save
+    unset "llam_active[$account]"
+
+    # Connections handled after this one in this pass must see the move.
+    tr_ip[$key]=$new_ip
+    rows+=("$key $new_ip")
+
+    ping_new_endpoint "${tr_mnt[$key]:-${acct_root[$account]}}" &
+    pecho "Account $account moved to $new_ip [$key], the NFS client reclaims its opens and locks there."
+}
+
+#
+# Poll the control file of each account mounted through a public endpoint
+# connection that AZNFS manages and move the connection once the account is
+# migrated, see the comment above llam_note().
+#
+process_account_migration()
+{
+    local IFS=$' \t\n'
+    local lines
+    local line
+    local key
+    local l_host
+    local l_ip
+    local l_nfsip
+    local l_conf
+    local l_log
+    local l_pid
+    local l_checksumhash
+    local l_timeout
+    local semicolons
+    local port
+    local hex
+    local dev
+    local server
+    local server_port
+    local root
+    local mountpoint
+    local source
+    local options
+    local path
+    local account
+    local accounts
+    local pins_changed=false
+    local res
+    local -a rows=()
+    local -A tr_kind tr_line tr_host tr_ip tr_conf tr_log tr_pid tr_cksum tr_timeout tr_pinkey tr_foreign tr_mnt tr_dup
+    local -A hex_tr tr_devs dev_tr vol_server srv_hex dev_account acct_root acct_public live_pinkeys
+
+    if [ "$LLAM_ENABLED" != "true" ]; then
+        return
+    fi
+
+    #
+    # Connections of non-TLS mounts: one local proxy IP per FQDN, DNATed to the
+    # storage IP.
+    #
+    lines=$(llam_read_mountmap "$MOUNTMAPv4NOTLS")
+
+    while IFS= read -r line; do
+        IFS=" " read -r l_host l_ip l_nfsip _ <<< "$line"
+        if [ -z "$l_host" ] || [ -z "$l_ip" ] || [ -z "$l_nfsip" ]; then
+            continue
+        fi
+        key="nt:${l_ip}"
+        rows+=("$key $l_nfsip")
+        if [ -n "${tr_kind[$key]}" ]; then
+            tr_dup[$key]=1
+        fi
+        tr_kind[$key]="notls"
+        tr_line[$key]=$line
+        tr_host[$key]=$l_host
+        tr_ip[$key]=$l_nfsip
+        tr_pinkey[$key]="nt:${l_ip}:${l_host}"
+        live_pinkeys[${tr_pinkey[$key]}]=1
+        hex=$(ip_to_hex "$l_ip") && hex_tr["${hex}:801"]=$key
+    done <<< "$lines"
+
+    #
+    # Connections of TLS mounts: one stunnel per storage IP, the NFS client
+    # connects to its local accept port. Entries with a mount that may be in
+    # progress are not moved, but still count for the checks below.
+    #
+    lines=$(llam_read_mountmap "$MOUNTMAPv4")
+
+    while IFS= read -r line; do
+        semicolons=${line//[^;]/}
+        if [ ${#semicolons} -ge 7 ]; then
+            IFS=";" read -r l_host l_ip l_conf l_log l_pid l_checksumhash _ l_timeout _ <<< "$line"
+        else
+            l_host=""
+            IFS=";" read -r l_ip l_conf l_log l_pid l_checksumhash _ l_timeout _ <<< "$line"
+        fi
+        if [ -z "$l_ip" ] || [ ! -f "$l_conf" ]; then
+            continue
+        fi
+        port=$(cat $l_conf | grep accept | cut -d ':' -f 2)
+        if ! [[ "$port" =~ ^[0-9]+$ ]]; then
+            continue
+        fi
+        key="tls:${port}"
+        rows+=("$key $l_ip")
+        # Entries with the same accept port, which of them the mounts use is unknown.
+        if [ -n "${tr_kind[$key]}" ]; then
+            tr_dup[$key]=1
+        fi
+        tr_kind[$key]="tls"
+        tr_line[$key]=$line
+        tr_host[$key]=$l_host
+        tr_ip[$key]=$l_ip
+        tr_conf[$key]=$l_conf
+        tr_log[$key]=$l_log
+        tr_pid[$key]=$l_pid
+        tr_cksum[$key]=$l_checksumhash
+        tr_timeout[$key]=$l_timeout
+        tr_pinkey[$key]="tls:${port}:${l_host}"
+        live_pinkeys[${tr_pinkey[$key]}]=1
+        hex_tr["7f000001:$(printf '%x' $port)"]=$key
+    done <<< "$lines"
+
+    # Pins of connections that are gone (unmounted) are not needed anymore.
+    for key in "${!llam_pin_old[@]}"; do
+        if [ -z "${live_pinkeys[$key]}" ]; then
+            unset "llam_pin_old[$key]" "llam_pin_epoch[$key]"
+            pins_changed=true
+        fi
+    done
+    if [ "$pins_changed" == "true" ]; then
+        llam_pins_save
+    fi
+
+    if [ ${#tr_kind[@]} -eq 0 ] || [ ! -r "$NFSFS_VOLUMES_FILE" ]; then
+        llam_prune_accounts
+        return
+    fi
+
+    #
+    # The NFS client's view: which connection (server address and port) each
+    # mounted filesystem uses. Accounts the NFS client trunks onto another
+    # account's connection show that connection, not their own.
+    #
+    while IFS=" " read -r dev server server_port; do
+        vol_server[$dev]=$server
+        key=${hex_tr["${server}:${server_port}"]}
+        if [ -n "$key" ]; then
+            dev_tr[$dev]=$key
+            tr_devs[$key]+=" $dev"
+        fi
+    done < <(awk '$1 == "v4" { print $4, tolower($2), tolower($3) }' "$NFSFS_VOLUMES_FILE" 2>/dev/null)
+
+    # Servers of all NFS clients, also those without a mounted filesystem.
+    while IFS=" " read -r server; do
+        srv_hex[$server]=1
+    done < <(awk '$1 == "v4" { print tolower($2) }' "$NFSFS_SERVERS_FILE" 2>/dev/null)
+
+    #
+    # The account of each filesystem from its export path (/<account>/<share>),
+    # and a mount of each account's share root, the only place the control file
+    # is served.
+    #
+    while IFS=" " read -r dev root mountpoint source options; do
+        key=${dev_tr[$dev]}
+        if [ -z "$key" ]; then
+            continue
+        fi
+
+        #
+        # A filesystem mounted through another connection was trunked onto
+        # this one, moving this connection would split their NFS client.
+        #
+        if [ "${tr_kind[$key]}" == "notls" ]; then
+            if [ "${source%%:*}" != "${key#nt:}" ]; then
+                tr_foreign[$key]=1
+            fi
+        elif [ "${source%%:*}" != "$LOCALHOST" ] || [[ ",$options," != *",port=${key#tls:},"* ]]; then
+            tr_foreign[$key]=1
+        fi
+
+        path=${source#*:}
+        IFS="/" read -r _ account _ <<< "$path"
+        account=${account,,}
+        if ! [[ "$account" =~ ^[a-z0-9]{1,64}$ ]] || [[ -n "${dev_account[$dev]}" && "${dev_account[$dev]}" != "$account" ]]; then
+            dev_account[$dev]="?"
+            continue
+        fi
+        dev_account[$dev]=$account
+
+        if ! llam_is_public_ipv4 "${tr_ip[$key]}"; then
+            continue
+        fi
+        acct_public[$account]=1
+
+        if [ -z "${tr_mnt[$key]}" ]; then
+            llam_unescape "$mountpoint"
+            tr_mnt[$key]=$LLAM_UNESCAPED
+        fi
+
+        if [ -z "${acct_root[$account]}" ] && [ "$root" == "/" ] && [[ "$path" =~ ^/[^/]+/[^/]+/?$ ]]; then
+            llam_unescape "$mountpoint"
+            acct_root[$account]=$LLAM_UNESCAPED
+        fi
+    done < <(awk '{ for (i = 7; i <= NF && $i != "-"; i++); if ($(i + 1) == "nfs4" || $(i + 1) == "nfs") print $3, $4, $5, $(i + 2), $(i + 3) }' "$MOUNTINFO_FILE" 2>/dev/null)
+
+    #
+    # Act on the last control file read of each account, per connection.
+    # Private endpoint connections never move, their IP stays the same.
+    #
+    for key in "${!tr_devs[@]}"; do
+        if ! llam_is_public_ipv4 "${tr_ip[$key]}"; then
+            continue
+        fi
+
+        accounts=""
+        for dev in ${tr_devs[$key]}; do
+            account=${dev_account[$dev]:-?}
+            if [[ " $accounts " != *" $account "* ]]; then
+                accounts="${accounts:+$accounts }$account"
+            fi
+        done
+
+        for account in $accounts; do
+            if [ "$account" != "?" ]; then
+                llam_handle_account "$key" "$account" "$accounts"
+            fi
+        done
+    done
+
+    # Start control file reads that are due.
+    for account in "${!acct_public[@]}"; do
+        if [ -z "${acct_root[$account]}" ]; then
+            llam_note "root:$account" warn "Account $account has no mount of its share root, its migration cannot be followed."
+            continue
+        fi
+
+        if llam_poll_running "$account"; then
+            if [ $((epoch_now - ${llam_poll_start[$account]})) -ge $((LLAM_POLL_TIMEOUT * 6)) ]; then
+                llam_note "poll:$account" warn "Reading the control file of account $account under ${acct_root[$account]} is hung."
+            fi
+            continue
+        fi
+
+        if [ "$epoch_now" -ge "${llam_next_poll[$account]:-0}" ]; then
+            llam_start_poll "$account" "${acct_root[$account]}"
+            # Until its result says otherwise.
+            llam_next_poll[$account]=$((epoch_now + LLAM_POLL_INTERVAL_IDLE))
+        fi
+    done
+
+    llam_prune_accounts
+}
+
+#
+# Forget the state of accounts that are not mounted through a public endpoint
+# connection anymore. acct_public of the caller holds the accounts that are.
+#
+llam_prune_accounts()
+{
+    local res
+    local account
+    local key
+
+    for res in "$LLAM_STATE_DIR"/*.res; do
+        account=${res##*/}
+        account=${account%.res}
+        if [ -f "$res" ] && [ -z "${acct_public[$account]}" ] && ! llam_poll_running "$account"; then
+            rm -f "$res"
+            unset "llam_next_poll[$account]" "llam_active[$account]"
+            unset "llam_last_note[acct:$account]" "llam_last_note[root:$account]" "llam_last_note[poll:$account]" "llam_last_note[read:$account]"
+            for key in "${!llam_evaluated[@]}"; do
+                if [[ "$key" == *"|$account" ]]; then
+                    unset "llam_evaluated[$key]"
+                fi
+            done
+        fi
+    done
+}
+
 # Load common aznfs helpers.
 AZNFS_VERSION=4
 . /opt/microsoft/aznfs/common.sh
@@ -752,6 +1920,22 @@ log_version_info
 # stunnel restarted after a reboot needs the directory of its pid file.
 if ! (umask 022; mkdir -p "$STUNNELPIDDIR"); then
     eecho "Not able to create ${STUNNELPIDDIR}!"
+fi
+
+# State of account migration handling, see process_account_migration().
+LLAM_STATE_DIR="${STUNNELPIDDIR}/llam"
+LLAM_PINS_FILE="${LLAM_STATE_DIR}/pins"
+llam_read_config
+llam_init_version_suffix
+if [ "$LLAM_ENABLED" == "true" ]; then
+    if (umask 077; mkdir -p "$LLAM_STATE_DIR"); then
+        # Control file reads of a previous run are stale.
+        rm -f "$LLAM_STATE_DIR"/*.res "$LLAM_STATE_DIR"/*.raw.* "$LLAM_STATE_DIR"/*.tmp.*
+        llam_pins_load
+    else
+        eecho "Not able to create ${LLAM_STATE_DIR}, account migration is not handled!"
+        LLAM_ENABLED=false
+    fi
 fi
 
 # Need to acquire lock on mountmap while validating chattr functionality
@@ -780,4 +1964,5 @@ while :; do
     epoch_now=$(date +%s)
     process_nfsv4_mounts
     process_nfsv4_notls_mounts
+    process_account_migration
 done
