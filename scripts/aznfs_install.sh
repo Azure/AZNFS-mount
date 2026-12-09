@@ -198,10 +198,8 @@ parse_user_config()
 
     # Read the value of AUTO_UPDATE_AZNFS from the configuration file.
     AUTO_UPDATE_AZNFS=$(egrep -o '^AUTO_UPDATE_AZNFS[[:space:]]*=[[:space:]]*[^[:space:]]*' "$CONFIG_FILE" | tr -d '[:blank:]' | cut -d '=' -f2)
-    if [ -z "$AUTO_UPDATE_AZNFS" ]; then
-        eecho "AUTO_UPDATE_AZNFS is missing in '$CONFIG_FILE'."
-        exit 1
-    fi
+    # Missing means not opted in, package upgrades no longer add the setting.
+    AUTO_UPDATE_AZNFS=${AUTO_UPDATE_AZNFS:-false}
 
     # Convert to lowercase for easy comparison later.
     AUTO_UPDATE_AZNFS=${AUTO_UPDATE_AZNFS,,}
