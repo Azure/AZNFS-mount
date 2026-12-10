@@ -18,6 +18,13 @@
 # every run. testing/test_mountmap_lock.sh is the deterministic regression test,
 # this one checks the locking holds up with real mounts.
 #
+# After every restart the test checks that a new watchdog process is running,
+# and that a mount made right after succeeds.
+#
+# TLS mounts only. A non-TLS mount of an endpoint that is already mounted does
+# not update its mountmap, so it would not exercise the locking.
+# testing/test_mountmap_lock.sh covers the non-TLS mountmap.
+#
 # Must run as root. Like testscript.sh, when RELEASE_NUMBER is set it installs
 # that AZNFS release first and removes it again at the end, it refuses to run
 # then if AZNFS is already installed. Otherwise it tests the AZNFS version
@@ -47,11 +54,9 @@ MOUNTMAPv4=/opt/microsoft/aznfs/data/mountmapv4
 MOUNTMAPv4NOTLS=/opt/microsoft/aznfs/data/mountmapv4notls
 WATCHDOG=aznfswatchdogv4
 
-# The mountmap the test's mounts are recorded in, as nfsv4mountscript.sh picks it.
 if [[ "$OPTIONS" == *notls* ]]; then
-    MOUNTMAP=$MOUNTMAPv4NOTLS
-else
-    MOUNTMAP=$MOUNTMAPv4
+    echo "notls is not supported, this test needs TLS mounts."
+    exit 1
 fi
 
 # Mount helper output when an update of a mountmap was refused.
@@ -193,9 +198,10 @@ remove_release()
 MPROOT=$(mktemp -d /mnt/aznfs-lock-e2e.XXXXXX) || exit 1
 chmod 0755 "$MPROOT"
 ANCHOR="$MPROOT/anchor"
+PROBE="$MPROOT/probe"
 RESULTS="$MPROOT/results"
 STOP="$MPROOT/stop"
-mkdir -p "$ANCHOR" "$RESULTS"
+mkdir -p "$ANCHOR" "$PROBE" "$RESULTS"
 
 PASS=0
 FAIL=0
@@ -229,6 +235,32 @@ start_watchdog()
     systemctl start $WATCHDOG
 }
 
+# MainPID of the watchdog, 0 if it is not running. (--value is too new for RHEL 7.)
+watchdog_pid()
+{
+    systemctl show -p MainPID $WATCHDOG | cut -d= -f2
+}
+
+#
+# Succeeds once a watchdog process other than $1 is active and still the same
+# process a second later. The unit restarts a watchdog that exits, so a new
+# process alone does not mean it came up.
+#
+watchdog_restarted()
+{
+    local old=$1 pid i
+
+    for ((i = 0; i < 20; i++)); do
+        pid=$(watchdog_pid)
+        if [ "$pid" != 0 ] && [ "$pid" != "$old" ] && systemctl is-active -q $WATCHDOG; then
+            sleep 1
+            [ "$(watchdog_pid)" == "$pid" ] && systemctl is-active -q $WATCHDOG && return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 #
 # Unmounts $1 until nothing is mounted on it any more, retrying for a while as
 # a share can still be busy right after it was mounted. Every attempt is
@@ -259,7 +291,7 @@ cleanup()
     touch "$STOP"
     [ -n "$WORKER_PIDS" ] && wait $WORKER_PIDS 2>/dev/null
 
-    for mp in "$MPROOT"/worker*; do
+    for mp in "$MPROOT"/worker* "$PROBE"; do
         [ -d "$mp" ] || continue
         if ! unmount "$mp"; then
             echo "[ERROR] Not able to unmount $mp: $UMOUNT_ERROR"
@@ -289,7 +321,7 @@ cleanup()
         CLEANUP_FAILED=1
     fi
 
-    for mp in "$MPROOT"/worker* "$ANCHOR"; do
+    for mp in "$MPROOT"/worker* "$PROBE" "$ANCHOR"; do
         mountpoint -q "$mp" 2>/dev/null || rmdir "$mp" 2>/dev/null
     done
     rm -rf "$RESULTS" "$STOP"
@@ -335,6 +367,25 @@ worker()
     done
 }
 
+#
+# Mounts the share on $PROBE and unmounts it again, recording "<rc> <mount
+# helper output>" in $RESULTS/probe. Fails if the mount fails. If $PROBE cannot
+# be unmounted, that is recorded in $RESULTS/umount_probe.
+#
+probe_mount()
+{
+    local out rc
+
+    out=$(timeout -s KILL $MOUNT_TIMEOUT mount -t aznfs "$SHARE" "$PROBE" -o "$OPTIONS" 2>&1)
+    rc=$?
+    echo "$rc $(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')" >> "$RESULTS/probe"
+    if ! unmount "$PROBE"; then
+        echo "$PROBE: $UMOUNT_ERROR" | tr '\n' ' ' >> "$RESULTS/umount_probe"
+        echo >> "$RESULTS/umount_probe"
+    fi
+    return $rc
+}
+
 echo "=== Parallel NFSv4 mounts of $SHARE while $WATCHDOG is restarted (${DURATION}s, $WORKERS workers)"
 
 start_watchdog
@@ -357,18 +408,30 @@ done
 
 restarts=0
 stop_starts=0
-start_failures=0
+restart_failures=0
+probe_failures=0
 while [ "$(date +%s)" -lt "$end" ]; do
     sleep "$(random_secs 25 50)"
+    old_pid=$(watchdog_pid)
     if [ $((RANDOM % 4)) -eq 0 ]; then
         systemctl stop $WATCHDOG
         sleep "$(random_secs 5 25)"
-        start_watchdog || start_failures=$((start_failures + 1))
+        start_watchdog
         stop_starts=$((stop_starts + 1))
     else
-        systemctl restart $WATCHDOG || start_failures=$((start_failures + 1))
+        systemctl restart $WATCHDOG
         restarts=$((restarts + 1))
     fi
+
+    # The watchdog must come back up, and a mount made right after must succeed.
+    if ! watchdog_restarted "$old_pid"; then
+        restart_failures=$((restart_failures + 1))
+        continue
+    fi
+    probe_mount || probe_failures=$((probe_failures + 1))
+
+    # Mounting on it again would stack mounts.
+    [ -e "$RESULTS/umount_probe" ] && break
 done
 
 wait $WORKER_PIDS
@@ -405,25 +468,39 @@ fi
 if [ $umount_failures -eq 0 ]; then
     pass "every mount was unmounted again"
 else
-    fail "$umount_failures worker(s) stopped early, not able to unmount their mount point"
+    fail "$umount_failures mount point(s) could not be unmounted, mounting on them stopped early"
     head -5 "$RESULTS/umount" | cut -c1-300 | sed 's/^/    /'
+fi
+
+if [ $restart_failures -eq 0 ]; then
+    pass "$WATCHDOG came back up after each of its $((restarts + stop_starts)) restarts"
+else
+    fail "$WATCHDOG did not come back up after $restart_failures of its $((restarts + stop_starts)) restarts"
+fi
+
+probes=$(grep -c . "$RESULTS/probe" 2>/dev/null)
+if [ $probe_failures -eq 0 ] && [ "${probes:-0}" -gt 0 ]; then
+    pass "a mount made right after each restart succeeded ($probes mounts)"
+else
+    fail "$probe_failures of ${probes:-0} mounts made right after a restart failed"
+    grep -v '^0 ' "$RESULTS/probe" 2>/dev/null | head -5 | cut -c1-300 | sed 's/^/    /'
 fi
 
 #
 # Guards against a run that tells nothing, f.e. the watchdog never coming back
 # up so that every mount was refused.
 #
-if [ $ok -ge $WORKERS ] && [ $((restarts + stop_starts)) -ge 5 ] && [ $start_failures -eq 0 ]; then
+if [ $ok -ge $WORKERS ] && [ $((restarts + stop_starts)) -ge 5 ]; then
     pass "$ok mounts succeeded across the watchdog restarts"
 else
-    fail "run not representative: $ok mounts succeeded, $((restarts + stop_starts)) restarts, $start_failures failed watchdog start(s)"
+    fail "run not representative: $ok mounts succeeded, $((restarts + stop_starts)) restarts"
 fi
 
-if mountpoint -q "$ANCHOR" && grep -q . "$MOUNTMAP" &&
-   [[ "$(lsattr -d "$MOUNTMAP" 2>/dev/null | awk '{print $1}')" == *i* ]]; then
-    pass "mount kept up during the run is still mounted, $MOUNTMAP is not empty and is immutable"
+if mountpoint -q "$ANCHOR" && grep -q . "$MOUNTMAPv4" &&
+   [[ "$(lsattr -d "$MOUNTMAPv4" 2>/dev/null | awk '{print $1}')" == *i* ]]; then
+    pass "mount kept up during the run is still mounted, $MOUNTMAPv4 is not empty and is immutable"
 else
-    fail "mount kept up during the run, or $MOUNTMAP, not in the expected state"
+    fail "mount kept up during the run, or $MOUNTMAPv4, not in the expected state"
 fi
 
 echo
