@@ -139,8 +139,6 @@ baseline()
 #
 setup_sandbox()
 {
-    local var
-
     ROOT="$SANDBOX/root"
     OPT="$ROOT/opt/microsoft/aznfs"
     DATA="$OPT/data"
@@ -148,35 +146,30 @@ setup_sandbox()
 
     [ -d "$ROOT" ] && chattr -R -f -i "$ROOT"
     rm -rf "$ROOT"
-    mkdir -p "$DATA" "$LOGDIR" "$ROOT/etc"
+    mkdir -p "$DATA" "$LOGDIR" "$ROOT/etc/logrotate.d"
 
     #
-    # OPTDIR is all there is to redirect on most versions, the log and the
-    # mountmaps live under it. Versions with a configurable log directory and
-    # a logrotate config also have their defaults redirected; those lines are
-    # optional, but must never be left pointing at the real system.
+    # Redirect every host path common.sh uses into the sandbox: OPTDIR (the log
+    # and the mountmaps live under it), the logrotate config, the fallback log
+    # directory and the stunnel pid directory the watchdog creates at startup.
     #
-    sed -e "s#^OPTDIR=\"/opt/microsoft/\${APPNAME}\"#OPTDIR=\"$OPT\"#" \
-        -e "s#^LOGROTATE_CONFIG=\"/etc/logrotate.d/\${APPNAME}\"#LOGROTATE_CONFIG=\"$ROOT/etc/logrotate.d/\${APPNAME}\"#" \
-        -e "s#^AZNFS_LOGDIR_DEFAULT=\"/var/log/aznfs\"#AZNFS_LOGDIR_DEFAULT=\"$LOGDIR\"#" \
+    sed -e "s#^OPTDIR=.*#OPTDIR=\"$OPT\"#" \
+        -e "s#^LOGROTATE_CONF=.*#LOGROTATE_CONF=\"$ROOT/etc/logrotate.d/\${APPNAME}\"#" \
+        -e "s#^FALLBACK_LOGDIR=.*#FALLBACK_LOGDIR=\"$ROOT/var/log/\${APPNAME}\"#" \
+        -e "s#^STUNNELPIDDIR=.*#STUNNELPIDDIR=\"$ROOT/run/\${APPNAME}\"#" \
         "$SOURCE_DIR/lib/common.sh" > "$OPT/common.sh"
 
     #
-    # A rewrite that did not apply would have the watchdog work on the real
-    # install, so that is fatal rather than a test failure.
+    # A path left pointing at the real system would have the watchdog change the
+    # host, so that is fatal rather than a test failure. This also catches host
+    # paths added to common.sh later.
     #
-    if ! grep -q "^OPTDIR=\"$OPT\"" "$OPT/common.sh"; then
-        echo "Not able to sandbox common.sh, aborting."
+    if ! grep -q "^OPTDIR=\"$OPT\"" "$OPT/common.sh" ||
+       grep -E '^[A-Za-z_][A-Za-z0-9_]*="/' "$OPT/common.sh" | grep -qvF "=\"$ROOT/"; then
+        echo "Not able to sandbox common.sh, aborting:"
+        grep -E '^[A-Za-z_][A-Za-z0-9_]*="/' "$OPT/common.sh" | grep -vF "=\"$ROOT/" | sed 's/^/  /'
         exit 1
     fi
-
-    for var in LOGROTATE_CONFIG AZNFS_LOGDIR_DEFAULT; do
-        if grep -q "^${var}=" "$OPT/common.sh" &&
-           ! grep -q "^${var}=\"$ROOT/" "$OPT/common.sh"; then
-            echo "Not able to sandbox $var in common.sh, aborting."
-            exit 1
-        fi
-    done
 
     sed -e "s#^\. /opt/microsoft/aznfs/common.sh#. $OPT/common.sh#" \
         "$SOURCE_DIR/src/aznfswatchdogv4" > "$OPT/aznfswatchdogv4"

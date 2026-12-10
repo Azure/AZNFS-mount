@@ -369,8 +369,9 @@ worker()
 
 #
 # Mounts the share on $PROBE and unmounts it again, recording "<rc> <mount
-# helper output>" in $RESULTS/probe. Fails if the mount fails. If $PROBE cannot
-# be unmounted, that is recorded in $RESULTS/umount_probe.
+# helper output>" in $RESULTS/probe. Fails if the mount fails or reports a
+# mountmap update error, which it can do and still succeed. If $PROBE cannot be
+# unmounted, that is recorded in $RESULTS/umount_probe.
 #
 probe_mount()
 {
@@ -383,7 +384,7 @@ probe_mount()
         echo "$PROBE: $UMOUNT_ERROR" | tr '\n' ' ' >> "$RESULTS/umount_probe"
         echo >> "$RESULTS/umount_probe"
     fi
-    return $rc
+    [ $rc -eq 0 ] && ! grep -qE "$MOUNTMAP_ERRORS" <<< "$out"
 }
 
 echo "=== Parallel NFSv4 mounts of $SHARE while $WATCHDOG is restarted (${DURATION}s, $WORKERS workers)"
@@ -437,7 +438,7 @@ done
 wait $WORKER_PIDS
 WORKER_PIDS=
 
-cat "$RESULTS"/worker* > "$RESULTS/all" 2>/dev/null
+cat "$RESULTS"/worker* "$RESULTS"/probe > "$RESULTS/all" 2>/dev/null
 cat "$RESULTS"/umount* > "$RESULTS/umount" 2>/dev/null
 total=$(grep -c . "$RESULTS/all")
 umount_failures=$(grep -c . "$RESULTS/umount")
@@ -483,7 +484,7 @@ if [ $probe_failures -eq 0 ] && [ "${probes:-0}" -gt 0 ]; then
     pass "a mount made right after each restart succeeded ($probes mounts)"
 else
     fail "$probe_failures of ${probes:-0} mounts made right after a restart failed"
-    grep -v '^0 ' "$RESULTS/probe" 2>/dev/null | head -5 | cut -c1-300 | sed 's/^/    /'
+    grep -E "^[^0]|$MOUNTMAP_ERRORS" "$RESULTS/probe" 2>/dev/null | head -5 | cut -c1-300 | sed 's/^/    /'
 fi
 
 #
