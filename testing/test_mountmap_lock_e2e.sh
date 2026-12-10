@@ -79,7 +79,7 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-for cmd in mount umount mountpoint systemctl timeout lsattr; do
+for cmd in mount umount mountpoint systemctl timeout lsattr pgrep; do
     if ! command -v $cmd >/dev/null 2>&1; then
         echo "'$cmd' is not installed, cannot run the test."
         exit 1
@@ -242,23 +242,29 @@ watchdog_pid()
 }
 
 #
-# Succeeds once a watchdog process other than $1 is active and still the same
-# process a second later. The unit restarts a watchdog that exits, so a new
-# process alone does not mean it came up.
+# Succeeds once a watchdog process other than $1 is active and has reached its
+# main loop, the first place it runs "sleep $MONITOR_INTERVAL_SECS". Until then
+# it may still be waiting for the mountmap lock, or exit.
 #
 watchdog_restarted()
 {
     local old=$1 pid i
 
-    for ((i = 0; i < 20; i++)); do
+    for ((i = 0; i < 60; i++)); do
         pid=$(watchdog_pid)
-        if [ "$pid" != 0 ] && [ "$pid" != "$old" ] && systemctl is-active -q $WATCHDOG; then
-            sleep 1
-            [ "$(watchdog_pid)" == "$pid" ] && systemctl is-active -q $WATCHDOG && return 0
+        if [ "$pid" != 0 ] && [ "$pid" != "$old" ] && systemctl is-active -q $WATCHDOG &&
+           pgrep -P "$pid" -xf "sleep $MONITOR_INTERVAL_SECS" >/dev/null; then
+            return 0
         fi
         sleep 0.5
     done
     return 1
+}
+
+# Appends "<rc> <mount helper output on one line>" to $1.
+record_mount()
+{
+    echo "$2 $(echo "$3" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')" >> "$1"
 }
 
 #
@@ -343,6 +349,9 @@ if [ ! -x /sbin/mount.aznfs ] || ! systemctl cat $WATCHDOG.service >/dev/null 2>
     exit 1
 fi
 
+MONITOR_INTERVAL_SECS=$(sed -n 's/^MONITOR_INTERVAL_SECS=//p' /opt/microsoft/aznfs/common.sh)
+MONITOR_INTERVAL_SECS=${MONITOR_INTERVAL_SECS:-5}
+
 #
 # Mounts and unmounts the share on its own mount point until $STOP appears or
 # the time is up, recording "<rc> <mount helper output>" for every mount. A
@@ -357,7 +366,7 @@ worker()
     while [ ! -e "$STOP" ] && [ "$(date +%s)" -lt "$end" ]; do
         out=$(timeout -s KILL $MOUNT_TIMEOUT mount -t aznfs "$SHARE" "$mp" -o "$OPTIONS" 2>&1)
         rc=$?
-        echo "$rc $(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')" >> "$RESULTS/worker$id"
+        record_mount "$RESULTS/worker$id" $rc "$out"
         if ! unmount "$mp"; then
             echo "$mp: $UMOUNT_ERROR" | tr '\n' ' ' >> "$RESULTS/umount$id"
             echo >> "$RESULTS/umount$id"
@@ -379,7 +388,7 @@ probe_mount()
 
     out=$(timeout -s KILL $MOUNT_TIMEOUT mount -t aznfs "$SHARE" "$PROBE" -o "$OPTIONS" 2>&1)
     rc=$?
-    echo "$rc $(echo "$out" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ')" >> "$RESULTS/probe"
+    record_mount "$RESULTS/probe" $rc "$out"
     if ! unmount "$PROBE"; then
         echo "$PROBE: $UMOUNT_ERROR" | tr '\n' ' ' >> "$RESULTS/umount_probe"
         echo >> "$RESULTS/umount_probe"
@@ -393,9 +402,13 @@ start_watchdog
 
 #
 # Kept mounted for the whole run, so the endpoint's TLS tunnel stays up and the
-# workers' mounts exercise the same mountmap updates the mounts at boot do.
+# workers' mounts exercise the same mountmap updates the mounts at boot do. Its
+# output is checked for mountmap errors along with the other mounts'.
 #
-if ! out=$(timeout -s KILL $MOUNT_TIMEOUT mount -t aznfs "$SHARE" "$ANCHOR" -o "$OPTIONS" 2>&1); then
+out=$(timeout -s KILL $MOUNT_TIMEOUT mount -t aznfs "$SHARE" "$ANCHOR" -o "$OPTIONS" 2>&1)
+rc=$?
+record_mount "$RESULTS/anchor" $rc "$out"
+if [ $rc -ne 0 ]; then
     echo "$out"
     echo "Not able to mount $SHARE, cannot run the test."
     exit 1
@@ -438,7 +451,7 @@ done
 wait $WORKER_PIDS
 WORKER_PIDS=
 
-cat "$RESULTS"/worker* "$RESULTS"/probe > "$RESULTS/all" 2>/dev/null
+cat "$RESULTS"/anchor "$RESULTS"/worker* "$RESULTS"/probe > "$RESULTS/all" 2>/dev/null
 cat "$RESULTS"/umount* > "$RESULTS/umount" 2>/dev/null
 total=$(grep -c . "$RESULTS/all")
 umount_failures=$(grep -c . "$RESULTS/umount")
@@ -474,9 +487,9 @@ else
 fi
 
 if [ $restart_failures -eq 0 ]; then
-    pass "$WATCHDOG came back up after each of its $((restarts + stop_starts)) restarts"
+    pass "$WATCHDOG came back up and reached its main loop after each of its $((restarts + stop_starts)) restarts"
 else
-    fail "$WATCHDOG did not come back up after $restart_failures of its $((restarts + stop_starts)) restarts"
+    fail "$WATCHDOG did not come back up and reach its main loop after $restart_failures of its $((restarts + stop_starts)) restarts"
 fi
 
 probes=$(grep -c . "$RESULTS/probe" 2>/dev/null)
