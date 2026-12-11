@@ -25,6 +25,9 @@ if [ "$1" == 'remove' -o "$1" == 'purge' ]; then
 			exit 1
 		fi
 	fi
+
+	# nfs-foresight: stop, disable and unlink it (the gate always exits 0).
+	/usr/lib/nfs-foresight/foresight-gate.sh remove || true
 fi
 
 flag_file="/tmp/.update_in_progress_from_watchdog.flag"
