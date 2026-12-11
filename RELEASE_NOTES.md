@@ -1,3 +1,10 @@
+# aznfs 3.0.22
+
+- Package installs and upgrades no longer prompt about auto-update, and upgrades keep an existing `AUTO_UPDATE_AZNFS` setting.
+- `AZNFS_NONINTERACTIVE_INSTALL=1` and `DEBIAN_FRONTEND=noninteractive` no longer enable auto-update. To opt in, set
+  `AUTO_UPDATE_AZNFS=true` in `/opt/microsoft/aznfs/data/config`.
+- Upgrades no longer stop and disable the watchdogs, so an interrupted upgrade leaves them running.
+
 # aznfs 3.0.21
 
 - Security: verify the stunnel source against its published SHA-256 checksum and build

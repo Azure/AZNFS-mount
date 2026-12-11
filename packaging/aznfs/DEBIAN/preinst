@@ -13,3 +13,13 @@ if [ "$init" != "systemd" ]; then
 	echo "Cannot install this package on a non-systemd system!"
 	exit 1
 fi
+
+# Re-enable and start watchdogs an older version's prerm stopped, in case postinst never runs.
+# Skip on watchdog-triggered updates (flag file): old prerm didn't stop them,
+# and re-enabling here would turn back on a watchdog an admin disabled.
+if [ "$1" == 'upgrade' ] && [ ! -f /tmp/.update_in_progress_from_watchdog.flag ] && [ -f /lib/systemd/system/aznfswatchdog.service ]; then
+	for svc in aznfswatchdog aznfswatchdogv4; do
+		systemctl enable $svc || true
+		systemctl start $svc || true
+	done
+fi
