@@ -338,8 +338,9 @@ if [ $package_updated -eq 1 ]; then
     secho "Successfully updated AZNFS version '$current_version' to '$available_upgrade_version'."
     pecho "Restarting aznfs watchdog service to apply changes..."
     systemctl daemon-reload
-    systemctl restart aznfswatchdog
+    # This script runs inside aznfswatchdog, so restarting it kills us: do it last.
     systemctl restart aznfswatchdogv4
+    systemctl restart aznfswatchdog
 else
     pecho "aznfs is already up-to-date."
 fi

@@ -67,13 +67,25 @@ jobs:
       uses: actions/checkout@v3
       with:
         path: amd64
+    - name: Install nfs-foresight build deps
+      shell: bash
+      continue-on-error: true
+      run: |
+        # Toolchain for the optional nfs-foresight CO-RE eBPF add-on. If anything is
+        # missing, build_foresight() skips it and the aznfs build is unaffected.
+        sudo apt-get update || true
+        sudo apt-get install -y clang libbpf-dev libelf-dev zlib1g-dev libzstd-dev linux-tools-generic || true
+        if ! bpftool version >/dev/null 2>&1; then
+          real=$(ls /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -1) || true
+          [ -n "$real" ] && sudo ln -sf "$real" /usr/local/bin/bpftool || true
+        fi
     - name: Run Package.sh
       shell: bash
       run: |
         export RELEASE_NUMBER=${{ github.event.inputs.versionName }}
         export STG_DIR=$GITHUB_WORKSPACE/amd64
         export SOURCE_DIR=$GITHUB_WORKSPACE/amd64
-        export BUILD_TYPE=${{ github.events.inputs.buildType }}
+        export BUILD_TYPE=${{ github.event.inputs.buildType }}
         chmod +x $SOURCE_DIR/package.sh
         $SOURCE_DIR/package.sh
     - name: Create Release
@@ -114,13 +126,25 @@ jobs:
       uses: actions/checkout@v3
       with:
         path: arm64
+    - name: Install nfs-foresight build deps
+      shell: bash
+      continue-on-error: true
+      run: |
+        # Toolchain for the optional nfs-foresight CO-RE eBPF add-on. If anything is
+        # missing, build_foresight() skips it and the aznfs build is unaffected.
+        sudo apt-get update || true
+        sudo apt-get install -y clang libbpf-dev libelf-dev zlib1g-dev libzstd-dev linux-tools-generic || true
+        if ! bpftool version >/dev/null 2>&1; then
+          real=$(ls /usr/lib/linux-tools/*/bpftool 2>/dev/null | head -1) || true
+          [ -n "$real" ] && sudo ln -sf "$real" /usr/local/bin/bpftool || true
+        fi
     - name: Run Package.sh
       shell: bash
       run: |
         export RELEASE_NUMBER=${{ github.event.inputs.versionName }}
         export STG_DIR=$GITHUB_WORKSPACE/arm64
         export SOURCE_DIR=$GITHUB_WORKSPACE/arm64
-        export BUILD_TYPE=${{ github.events.inputs.buildType }}
+        export BUILD_TYPE=${{ github.event.inputs.buildType }}
         chmod +x $SOURCE_DIR/package.sh
         $SOURCE_DIR/package.sh
     - name: Create Release
