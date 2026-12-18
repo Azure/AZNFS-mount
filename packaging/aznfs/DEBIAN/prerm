@@ -43,7 +43,8 @@ if [ -f "$flag_file" ]; then
 	fi
 fi
 
-if [ ! -f "$flag_file" ]; then
+# On upgrade leave the watchdogs running, postinst restarts them.
+if [ "$1" == 'remove' ]; then
 	# Stop aznfswatchdog service and clean it.
 	systemctl stop aznfswatchdog
 	systemctl disable aznfswatchdog
