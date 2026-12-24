@@ -8,8 +8,21 @@
 # Exit on error.
 set -e
 
+FLAG_FILE="/tmp/.update_in_progress_from_watchdog.flag"
+
 init="$(ps -q 1 -o comm=)"
 if [ "$init" != "systemd" ]; then
 	echo "Cannot install this package on a non-systemd system!"
 	exit 1
+fi
+
+# Re-enable and start watchdogs an older version's prerm stopped, in case postinst never runs.
+# Skip on watchdog-triggered updates (flag file): old prerm didn't stop them,
+# and re-enabling here would turn back on a watchdog an admin disabled.
+# Failures only warn: a failed preinst makes dpkg run the old postinst, whose auto-update prompt can block unattended upgrades.
+if [ "$1" == 'upgrade' ] && [ ! -f "$FLAG_FILE" ] && [ -f /lib/systemd/system/aznfswatchdog.service ]; then
+	for svc in aznfswatchdog aznfswatchdogv4; do
+		systemctl enable $svc || echo "WARNING: Failed to enable $svc, run 'systemctl enable $svc' after the upgrade." >&2
+		systemctl start $svc || echo "WARNING: Failed to start $svc, aznfs mounts are not monitored until 'systemctl start $svc' succeeds." >&2
+	done
 fi
