@@ -84,6 +84,11 @@ NFS Foresight is **disabled by default**. Use `sudo systemctl start nfs-foresigh
 to start it and `sudo nfs-foresight --status` to check its status. Use `systemctl`
 to manage startup at boot. The AZNFS watchdog does not manage Foresight.
 
+Official releases and prereleases require Foresight in x86-64 DEBs and standard,
+SUSE and Azure Linux RPMs. ARM64 and custom stunnel packages omit the daemon.
+Local builds may skip Foresight if it cannot be built. Set `REQUIRE_FORESIGHT=1`
+to enforce the same build and package checks as release jobs.
+
 The launcher selects the executable for the running kernel each time it starts.
 It requires kernel BTF and either Linux 5.12 or newer, or a 4.18 kernel with the
 legacy executable included in the generic RPM. Removing AZNFS or downgrading to a

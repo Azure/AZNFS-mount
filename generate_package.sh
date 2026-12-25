@@ -123,6 +123,7 @@ generate_rpm_package()
 
 	# Create the rpm package.
 	rpmbuild --define "custom_stunnel $custom_stunnel_required" --define "azurelinux_build $azurelinux_build_required" --define "_topdir ${STG_DIR}/${rpm_dir}${rpmbuild_dir}" -v -bb ${STG_DIR}/${rpm_dir}/tmp/aznfs.spec
+	verify_foresight_package "${STG_DIR}/${rpm_dir}${rpmbuild_dir}/RPMS/${arch}/${rpm_pkg_dir}.rpm" "$rpm_dir"
 
 	# Remove the temporary files.
 	rm ${STG_DIR}/${rpm_pkg_dir}.tar.gz
@@ -178,7 +179,6 @@ cmake -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
 make
 popd
 
-# Build the optional nfs-foresight payload for either packaging branch.
 build_foresight
 
 if [ "$BUILD_MACHINE" != "azurelinux" ]; then
@@ -258,6 +258,7 @@ if [ "$BUILD_MACHINE" != "azurelinux" ]; then
 
 	# Create the deb package.
 	dpkg-deb -Zgzip --root-owner-group --build $STG_DIR/deb/$pkg_dir
+	verify_foresight_package "${STG_DIR}/deb/${pkg_dir}.deb" deb
 
 	#########################
 	# Generate .rpm package #
