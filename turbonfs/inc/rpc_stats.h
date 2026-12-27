@@ -240,9 +240,7 @@ public:
             opstats[optype].total_usec += (stamp.complete - stamp.start);
         } else if (stamp.issue == 0) {
             /*
-             * Requests not issued.
-             * See skip_mtime_update() for how we can come here for
-             * FUSE_SETATTR.
+             * Requests completed without a backend RPC.
              *
              * Note: FUSE_FLUSH is never issued as an RPC to the server,
              *       so all FUSE_FLUSH tasks come here.

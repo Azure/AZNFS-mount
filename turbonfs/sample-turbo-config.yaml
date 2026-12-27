@@ -101,6 +101,8 @@ consistency: solowriter
 # User cache is always enabled, it can be memory and/or file backed (file
 # backed cache is currently not supported).
 # kernel cache can be controlled using cache.data.kernel.enable config.
+# Kernel writeback is always disabled to preserve caller credentials.
+# Turbo's user cache still buffers writes with the originating identity.
 # Memory backed caches are controlled using cache.data.* configs, while
 # file backed cache are controlled using filecache.* configs.
 #
