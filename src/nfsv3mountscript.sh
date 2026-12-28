@@ -365,6 +365,24 @@ fix_read_ahead_config()
 }
 
 #
+# Replace each comma-separated mount option that is equal to $1 with $2.
+# The function compares plain text, so special characters have no effect.
+#
+replace_mount_option()
+{
+    local option result=""
+
+    while IFS= read -r -d ',' option; do
+        if [ "$option" = "$1" ]; then
+            option="$2"
+        fi
+        result+="$option,"
+    done <<< "$MOUNT_OPTIONS,"
+
+    MOUNT_OPTIONS=${result%,}
+}
+
+#
 # Help fix the mount options passed in by user.
 #
 fix_mount_options()
@@ -376,7 +394,7 @@ fix_mount_options()
         value="${BASH_REMATCH[1]}"
         if [ "$value" != "sys" ]; then
             pecho "Unsupported mount option sec=$value, fixing to sec=sys!"
-            MOUNT_OPTIONS=$(echo "$MOUNT_OPTIONS" | sed "s/\<sec\>=$value/sec=sys/g")
+            replace_mount_option "sec=$value" "sec=sys"
         fi
     fi
 
@@ -394,7 +412,7 @@ fix_mount_options()
         value="${BASH_REMATCH[1]}"
         if [ "$value" != "tcp" ]; then
             pecho "Unsupported mount option proto=$value, fixing to proto=tcp!"
-            MOUNT_OPTIONS=$(echo "$MOUNT_OPTIONS" | sed "s/\<proto\>=$value/proto=tcp/g")
+            replace_mount_option "proto=$value" "proto=tcp"
         fi
     fi
 
