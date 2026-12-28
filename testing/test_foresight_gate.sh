@@ -10,8 +10,13 @@ gate=$lib/foresight-gate.sh
 public=$root/usr/sbin/nfs-foresight
 unit=$root/lib/systemd/system/nfs-foresight.service
 config=$root/etc/nfs-foresight
-mkdir -p "$lib" "$root"/{bin,usr/sbin,sys/kernel/btf,etc/systemd/system,lib/systemd/system}
+data=$root/opt/microsoft/aznfs/data
+mkdir -p "$lib" "$data" "$root"/{bin,run,usr/sbin,sys/kernel/btf,etc/systemd/system,lib/systemd/system}
 export PATH="$root/bin:$PATH" root kernel=6.8.0
+if ! command -v flock >/dev/null; then
+    echo 'SKIP: lock contention (no flock)'
+    printf '#!/bin/bash\nexit 0\n' > "$root/bin/flock"
+fi
 cat > "$root/bin/uname" <<'SH'
 #!/bin/bash
 echo "$kernel"
@@ -19,7 +24,14 @@ SH
 cat > "$root/bin/systemctl" <<'SH'
 #!/bin/bash
 echo "$*" >> "$root/calls"
-[[ $1 != "${fail:-}" ]]
+if [[ $1 == "${fail:-}" ]]; then echo "failed $1" >&2; exit 1; fi
+case "$1" in
+    enable) touch "$root/boot" ;;
+    disable) rm -f "$root/boot" ;;
+    start) touch "$root/running" ;;
+    stop) rm -f "$root/running" ;;
+    is-active) [[ -e $root/running ]] ;;
+esac
 SH
 cat > "$lib/nfs-foresight" <<'SH'
 #!/bin/bash
@@ -44,6 +56,106 @@ rc=0; kernel=5.11.0 "$public" 2>/dev/null || rc=$?
 [[ $(kernel=4.18.0-477 "$public" remove) == $'nfs-foresight-legacy\nremove' ]]
 [[ $(kernel=5.12.0 "$public" install 'one argument') == $'nfs-foresight\ninstall\none argument' ]]
 echo 'PASS: runtime selection and command arguments'
+
+poll() { : > "$root/calls"; "$gate" apply 2> "$root/log"; }
+request() { printf 'nfs-foresight_mode=%s\n' "$1" > "$data/config"; }
+running() { [[ -e $root/boot && -e $root/running && $(cat "$config/enabled") == "$1" ]]; }
+stopped() { [[ ! -e $root/boot && ! -e $root/running && $(cat "$config/enabled") == 0 ]]; }
+printf 'AUTO_UPDATE_AZNFS=false\n#nfs-foresight_mode=ACTIVE\n' > "$data/config"
+poll
+[[ ! -s $root/calls && ! -s $root/log ]]
+printf 'nfs-foresight_mode=STOPPED\r\n nfs-foresight_mode = active  # opt in' > "$data/config"
+cp "$data/config" "$root/original"
+poll; running 1
+cmp "$data/config" "$root/original"
+request OBSERVER; poll; running 0
+request STOPPED; poll; stopped
+request OBSERVER; poll; running 0
+request ACTIVE; poll; running 1
+rm "$root/boot" "$root/running"
+echo 0 > "$config/enabled"
+"$gate" install
+poll; stopped
+[[ ! -s $root/calls ]]
+request 'A CTIVE'
+if poll; then exit 1; fi
+grep -q 'expected ACTIVE' "$root/log"
+if poll; then exit 1; fi
+[[ ! -s $root/log && ! -s $root/calls ]]
+rm "$data/config"
+poll; stopped
+request ACTIVE; poll; stopped
+echo 'PASS: one-shot modes, invalid input, manual overrides and upgrade'
+
+request STOPPED; poll
+for action in enable start is-active; do
+    request ACTIVE
+    if fail=$action poll; then exit 1; fi
+    grep -q "failed $action" "$root/log"
+    if fail=$action poll; then exit 1; fi
+    [[ -s $root/calls && ! -s $root/log ]]
+    request STOPPED; poll; stopped
+done
+for action in stop disable; do
+    request ACTIVE; poll
+    request STOPPED
+    if fail=$action poll; then exit 1; fi
+    [[ $(cat "$config/enabled") == 0 ]]
+    if [[ $action == disable ]]; then [[ ! -e $root/running ]]; else [[ ! -e $root/boot ]]; fi
+    poll; stopped
+done
+request ACTIVE
+if [[ ! -e $root/bin/flock ]]; then
+    ( flock -x 8; poll; [[ ! -s $root/calls ]] ) 8>>"$root/run/aznfs-foresight.lock"
+fi
+mkdir "$root/saved-state"
+mv "$data/nfs-foresight.applied" "$root/saved-state/"
+mkdir "$data/nfs-foresight.applied"
+if poll; then exit 1; fi
+[[ ! -s $root/calls ]]
+stopped
+rmdir "$data/nfs-foresight.applied"
+mv "$root/saved-state/nfs-foresight.applied" "$data/"
+export real_mv
+real_mv=$(command -v mv)
+cat > "$root/bin/mv" <<'SH'
+#!/bin/bash
+if [[ $3 == */nfs-foresight.applied && $(cat "$2") == ACTIVE ]]; then exit 1; fi
+exec "$real_mv" "$@"
+SH
+chmod +x "$root/bin/mv"
+if poll; then exit 1; fi
+running 1
+rm "$root/bin/mv"
+request STOPPED; poll; stopped
+request ACTIVE
+poll; running 1
+echo 0 > "$config/enabled"
+mkdir "$root/payload"
+mv "$lib/nfs-foresight" "$lib/nfs-foresight-legacy" "$root/payload/"
+"$gate" install
+stopped
+mv "$root/payload/"* "$lib/"
+"$gate" install
+poll; stopped
+request STOPPED; poll; stopped
+echo 'PASS: retries, superseded requests, failed state persistence and payload replacement'
+
+request OBSERVER
+kernel=5.11.0 poll
+[[ -e $root/boot && ! -e $root/running && $(cat "$config/enabled") == 0 ]]
+request STOPPED; poll; stopped
+request ACTIVE
+ln -s /dev/null "$root/etc/systemd/system/nfs-foresight.service"
+if poll; then exit 1; fi
+[[ ! -s $root/calls ]]
+stopped
+rm "$root/etc/systemd/system/nfs-foresight.service"
+"$gate" install
+running 1
+request STOPPED; poll; stopped
+rm "$data/config"
+echo 'PASS: unsupported kernel, mask and preconfigured installation'
 
 # A failed stop must abort removal before any other service or file is touched.
 check_failed_stop() {
@@ -83,6 +195,9 @@ for path in "$public" "$root/etc/systemd/system/nfs-foresight.service" "$unit"; 
     : > "$root/calls"
     "$gate" install 2> "$root/log"
     "$gate" remove 2>> "$root/log"
+    request ACTIVE
+    if poll; then exit 1; fi
+    rm "$data/config"
     [[ ! -s $root/calls && $(cat "$path") == standalone ]]
     rm "$path"
 done
