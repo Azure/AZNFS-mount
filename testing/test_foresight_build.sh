@@ -14,6 +14,7 @@ expect_failure() {
     fi
 }
 
+pkg-config() { return "${old_libbpf:-0}"; }
 git() { return 1; }
 unset REQUIRE_FORESIGHT
 build_foresight
@@ -34,6 +35,7 @@ FORESIGHT_SRC=$root/src
 mkdir -p "$FORESIGHT_SRC"/{config,systemd}
 touch "$FORESIGHT_SRC"/{foresight,foresight-legacy,config/foresight.conf,systemd/nfs-foresight.service}
 make() { return 0; }
+old_libbpf=1 expect_failure build_foresight
 build_foresight
 stage_foresight "$root/package" rpm
 payload=$root/package/usr/libexec/nfs-foresight
