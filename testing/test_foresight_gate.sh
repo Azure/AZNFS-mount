@@ -31,6 +31,7 @@ case "$1" in
     start) echo 100 > "$root/running" ;;
     stop) rm -f "$root/running" ;;
     is-active) [[ -e $root/running ]] ;;
+    is-enabled) [[ -e $root/boot ]] ;;
     show) if [[ -e $root/running ]]; then cat "$root/running"; else echo 0; fi ;;
 esac
 SH
@@ -174,7 +175,29 @@ mv "$lib/nfs-foresight" "$lib/nfs-foresight-legacy" "$root/payload/"
 stopped
 mv "$root/payload/"* "$lib/"
 "$gate" install
-poll; stopped
+poll; running 0
+# Losing and regaining the runtime restores the service, not the last request.
+rm "$root/running"
+"$gate" remove; "$gate" install
+[[ -e $root/boot && ! -e $root/running ]]
+request STOPPED; poll; stopped
+echo 100 > "$root/running"
+"$gate" remove; stopped
+"$gate" install
+[[ ! -e $root/boot && -e $root/running ]]
+rm "$root/running"
+"$gate" install; stopped
+request ACTIVE; poll
+"$gate" remove
+request STOPPED
+: > "$root/calls"
+"$gate" install 2> "$root/log"; stopped
+if grep -q '^start ' "$root/calls"; then exit 1; fi
+# A failure first seen by the package manager must still reach the watchdog's log.
+request ACTIVE
+fail=start "$gate" install 2> "$root/log"
+if fail=start poll; then exit 1; fi
+grep -q 'failed start' "$root/log"
 request STOPPED; poll; stopped
 echo 'PASS: retries, superseded requests, failed state persistence and payload replacement'
 
@@ -201,7 +224,7 @@ check_failed_stop() {
         echo "Unexpected success: $*" >&2
         exit 1
     fi
-    [[ $(cat "$root/calls") == 'stop nfs-foresight.service' && -f $unit && -L $public ]]
+    [[ $(grep -v '^is-' "$root/calls") == 'stop nfs-foresight.service' && -f $unit && -L $public ]]
 }
 sed -e "s|/usr/libexec/|$root/usr/libexec/|g" -e "s|/opt/microsoft/|$root/opt/microsoft/|g" \
     -e '/^flag_file=/,$d' "$repo/packaging/aznfs/DEBIAN/prerm" > "$root/prerm"
@@ -214,13 +237,10 @@ check_failed_stop bash "$root/prerm" remove
 check_failed_stop bash "$root/preun" 0
 echo 'PASS: optional refresh and failed removal through both package hooks'
 
-# Upgrade from the previous direct-link layout, keeping operator settings.
-ln -sfn "$lib/nfs-foresight" "$public"
-cp "$lib/nfs-foresight.service" "$unit"
+# Operator settings survive an upgrade and a removal.
 echo custom > "$config/foresight.conf"
 echo 1 > "$config/enabled"
 "$gate" install
-[[ $(readlink "$public") == "$gate" ]]
 [[ $(cat "$config/foresight.conf") == custom && $(cat "$config/enabled") == 1 ]]
 "$gate" remove
 [[ ! -L $public && ! -e $unit ]]
@@ -265,7 +285,8 @@ fi
 # RPM postun must work after the gate has already been erased.
 sed -n '/^elif .*foresight-gate.sh/,$p' "$repo/packaging/aznfs/RPM/aznfs.spec" |
     sed -e '1s/^elif /if /' -e "s|/usr/|$root/usr/|g" -e "s|/lib/systemd/|$root/lib/systemd/|g" \
-        -e "s|/etc/systemd/|$root/etc/systemd/|g" -e "s|/run/systemd/|$root/run/systemd/|g" > "$root/downgrade"
+        -e "s|/etc/systemd/|$root/etc/systemd/|g" -e "s|/run/systemd/|$root/run/systemd/|g" \
+        -e "s|/opt/|$root/opt/|g" -e "s|/etc/nfs-|$root/etc/nfs-|g" > "$root/downgrade"
 rm -f "$unit"
 "$gate" install
 echo replacement > "$unit"
@@ -277,6 +298,8 @@ mv "$root/saved" "$gate"
 rm "$unit"
 "$gate" install
 rm "$gate"
+touch "$root/boot" "$root/running"
 bash "$root/downgrade"
+[[ $(cat "$data/nfs-foresight.restore") == 'enable start' ]]
 [[ ! -L $public && ! -e $unit && $(cat "$config/foresight.conf") == custom ]]
 echo 'PASS: RPM downgrade with and without a replacement unit'

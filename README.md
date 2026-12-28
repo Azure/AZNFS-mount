@@ -123,8 +123,10 @@ The launcher selects the executable for the running kernel each time it starts.
 It requires kernel BTF and either Linux 5.12 or newer, or a 4.18 kernel with the
 legacy executable included in the generic RPM. Removing AZNFS or downgrading to a
 version without Foresight removes the bundled runtime but keeps `/etc/nfs-foresight/`.
+The next version with Foresight then puts the service back as it was.
 If Foresight fails to stop during uninstall, resolve the service error and retry
 the uninstall. The package keeps the launcher and service unit in place for that retry.
+`dpkg` continues a downgrade even if the service cannot be stopped, so stop it first.
 
 ## Usage Instructions
 

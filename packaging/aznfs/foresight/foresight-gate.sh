@@ -22,6 +22,7 @@ CONF=$CONF_DIR/foresight.conf
 ENABLED=$CONF_DIR/enabled
 DATA=/opt/microsoft/aznfs/data
 APPLIED=$DATA/nfs-foresight.applied
+RESTORE=$DATA/nfs-foresight.restore
 LOCK=/run/aznfs-foresight.lock
 
 log() { echo "nfs-foresight: $*" >&2; }
@@ -51,22 +52,14 @@ fi
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 
 can_manage() {
-	local target=''
 	if exists "/etc/systemd/system/$SERVICE" || exists "/run/systemd/system/$SERVICE"; then
 		return 1
 	fi
-	if exists "$SBIN"; then
-		target=$(readlink "$SBIN") || return 1
-		case $target in
-		"$GATE"|"$BIN_DEFAULT"|"$BIN_LEGACY") ;;
-		*) return 1 ;;
-		esac
+	if exists "$SBIN" && [ "$(readlink "$SBIN")" != "$GATE" ]; then
+		return 1
 	fi
 	exists "$UNIT" || return 0
-	[ -f "$UNIT" ] && [ ! -L "$UNIT" ] || return 1
-	grep -qxF "$UNIT_MARK" "$UNIT" && return 0
-	# Migrate only an old direct binary link paired with the unchanged AZNFS unit.
-	[[ $target == "$BIN_DEFAULT" || $target == "$BIN_LEGACY" ]] && cmp -s "$UNIT" "$LIBEXEC/$SERVICE"
+	[ -f "$UNIT" ] && [ ! -L "$UNIT" ] && grep -qxF "$UNIT_MARK" "$UNIT"
 }
 
 # The daemon watches the directory for changes. Publish complete values only.
@@ -125,7 +118,7 @@ configured_mode() {
 }
 
 apply_config() {
-	local mode saved='' output
+	local mode saved='' output action actions=()
 	mode=$(configured_mode) || return 1
 	if [ -f "$APPLIED" ]; then
 		saved=$(<"$APPLIED") || return 1
@@ -133,7 +126,12 @@ apply_config() {
 	# An already consumed STOPPED can have been overridden manually.
 	if [[ $1 == install && ( $mode != STOPPED || $mode == "$saved" ) ]]; then
 		systemctl try-restart "$SERVICE" || echo "WARNING: service refresh failed"
+		[ ! -f "$RESTORE" ] || read -ra actions < "$RESTORE"
+		for action in "${actions[@]}"; do
+			systemctl "$action" "$SERVICE" || echo "WARNING: could not $action the service again"
+		done
 	fi
+	[ "$1" != install ] || rm -f "$RESTORE"
 	[ -n "$mode" ] || return 0
 	case $mode in
 	ACTIVE|OBSERVER|STOPPED) ;;
@@ -166,7 +164,10 @@ apply_once() {
 		[ -z "$message" ] || log "$message"
 		return 0
 	fi
-	if [ ! -s "$LOCK" ] || [ "$(<"$LOCK")" != "$message" ]; then
+	if [ "$1" = install ]; then
+		# This goes to the package manager's output. Let the watchdog log it too.
+		log "WARNING: ${message:-mode change failed}; will retry"
+	elif [ ! -s "$LOCK" ] || [ "$(<"$LOCK")" != "$message" ]; then
 		log "WARNING: ${message:-mode change failed}; will retry"
 		printf '%s\n' "$message" > "$LOCK"
 	fi
@@ -174,8 +175,13 @@ apply_once() {
 }
 
 remove_runtime() {
+	local state=''
 	if [ -f "$UNIT" ]; then
+		# After a downgrade, a later install puts the service back as it was.
+		! systemctl is-enabled --quiet "$SERVICE" || state=enable
+		! systemctl is-active --quiet "$SERVICE" || state+=" start"
 		systemctl stop "$SERVICE" || return 1
+		echo "$state" > "$RESTORE"
 		systemctl disable "$SERVICE" || return 1
 		rm -f "$UNIT" || return 1
 		systemctl daemon-reload || return 1

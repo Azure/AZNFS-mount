@@ -416,6 +416,11 @@ elif [ ! -e /usr/libexec/nfs-foresight/foresight-gate.sh ]; then
 	   [ ! -L "$unit" ] && grep -qxF '# Installed by the aznfs package' "$unit" &&
 	   [ ! -e "/etc/systemd/system/$service" ] && [ ! -L "/etc/systemd/system/$service" ] &&
 	   [ ! -e "/run/systemd/system/$service" ] && [ ! -L "/run/systemd/system/$service" ]; then
+		# As in the gate: a later upgrade puts the service back as it was.
+		state=
+		! systemctl is-enabled --quiet "$service" || state=enable
+		! systemctl is-active --quiet "$service" || state="$state start"
+		echo "$state" > /opt/microsoft/aznfs/data/nfs-foresight.restore
 		systemctl disable --now "$service" &&
 			rm -f /usr/sbin/nfs-foresight "$unit" &&
 			systemctl daemon-reload || echo "WARNING: nfs-foresight cleanup failed" >&2
