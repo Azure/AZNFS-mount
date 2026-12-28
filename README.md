@@ -101,7 +101,10 @@ case-insensitive. Missing, empty or invalid values leave the service alone.
 Each mode change is applied once. AZNFS never rewrites the setting or undoes
 later manual changes to `systemctl` or `/etc/nfs-foresight/enabled`. To reapply
 the same mode, switch to another mode first and let it take effect. Failed
-commands are retried while requested. Standalone installations, masked units
+commands are retried while requested. On startup AZNFS checks for a live
+Foresight policy. If none is visible (for example, no matching NFS mount), it
+checks that the same process stays active for five seconds instead. After
+that initial check, systemd handles failures. Standalone installations, masked units
 and replacement units are left alone. On an unsupported kernel, a start request
 enables the service for a compatible boot without trying to run it now.
 

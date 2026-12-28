@@ -81,7 +81,7 @@ write_value() {
 }
 
 request_mode() {
-	local flag=0 failed=0
+	local failed=0 pid
 	if [ "$1" = STOPPED ]; then
 		# Still attempt shutdown if disabling prewarming or boot startup fails.
 		write_value "$ENABLED" 0 || failed=1
@@ -89,31 +89,56 @@ request_mode() {
 		systemctl stop "$SERVICE" || failed=1
 		return "$failed"
 	fi
-	[ "$1" != ACTIVE ] || flag=1
-	write_value "$ENABLED" "$flag" && systemctl enable "$SERVICE" || return 1
+	# Do not activate a running observer if boot enablement fails. Conversely,
+	# an observer request should turn off prewarming even if enablement fails.
+	if [ "$1" = ACTIVE ]; then
+		systemctl enable "$SERVICE" && write_value "$ENABLED" 1 || return 1
+	else
+		write_value "$ENABLED" 0 && systemctl enable "$SERVICE" || return 1
+	fi
 	if ! select_binary >/dev/null; then
 		echo "enabled for a compatible boot; unsupported kernel or missing BTF"
 		return 0
 	fi
-	systemctl start "$SERVICE" && systemctl is-active --quiet "$SERVICE"
+	systemctl start "$SERVICE" || return 1
+	pid=$(systemctl show -p MainPID --value "$SERVICE") || return 1
+	[[ $pid =~ ^[1-9][0-9]*$ ]] || { echo "no running daemon after start"; return 1; }
+	# Type=simple reports active before initialization. Without an in-scope
+	# mount there is no live policy, so allow one poll interval for early exits.
+	if ! timeout 2 "$SBIN" --status | grep -q '^live: ready=1 '; then
+		sleep 5 || return 1
+	fi
+	if ! systemctl is-active --quiet "$SERVICE" ||
+	   [ "$(systemctl show -p MainPID --value "$SERVICE")" != "$pid" ]; then
+		echo "daemon exited or restarted during startup"
+		return 1
+	fi
+}
+
+configured_mode() {
+	[ -f "$DATA/config" ] || return 0
+	LC_ALL=C awk '/^[[:space:]]*nfs-foresight_mode[[:space:]]*=/ {
+		sub(/^[^=]*=[[:space:]]*/, "")
+		sub(/[[:space:]]*(#.*)?$/, "")
+		mode = toupper($0)
+	} END { print mode }' "$DATA/config"
 }
 
 apply_config() {
 	local mode saved='' output
-	[ -f "$DATA/config" ] || return 0
-	mode=$(LC_ALL=C awk '/^[[:space:]]*nfs-foresight_mode[[:space:]]*=/ {
-		sub(/^[^=]*=[[:space:]]*/, "")
-		sub(/[[:space:]]*(#.*)?$/, "")
-		mode = toupper($0)
-	} END { print mode }' "$DATA/config") || return 1
+	mode=$(configured_mode) || return 1
+	if [ -f "$APPLIED" ]; then
+		saved=$(<"$APPLIED") || return 1
+	fi
+	# An already consumed STOPPED can have been overridden manually.
+	if [[ $1 == install && ( $mode != STOPPED || $mode == "$saved" ) ]]; then
+		systemctl try-restart "$SERVICE" || echo "WARNING: service refresh failed"
+	fi
 	[ -n "$mode" ] || return 0
 	case $mode in
 	ACTIVE|OBSERVER|STOPPED) ;;
 	*) echo "nfs-foresight_mode: expected ACTIVE, OBSERVER or STOPPED"; return 1 ;;
 	esac
-	if [ -f "$APPLIED" ]; then
-		saved=$(<"$APPLIED") || return 1
-	fi
 	[ "$mode" != "$saved" ] || return 0
 	if ! can_manage || [ ! -f "$UNIT" ] || [ "$(readlink "$SBIN")" != "$GATE" ] ||
 	   [[ ! -x $BIN_DEFAULT && ! -x $BIN_LEGACY ]]; then
@@ -136,7 +161,7 @@ apply_config() {
 # Remember the last warning in the boot-local lock file, not in the operator's config.
 apply_once() {
 	local message
-	if message=$(apply_config 2>&1); then
+	if message=$(apply_config "$1" 2>&1); then
 		[ ! -s "$LOCK" ] || : > "$LOCK"
 		[ -z "$message" ] || log "$message"
 		return 0
@@ -172,15 +197,14 @@ do_install() {
 	printf '\n%s\n' "$UNIT_MARK" >> "$UNIT" || return 1
 	ln -sfn "$GATE" "$SBIN" || return 1
 	systemctl daemon-reload || return 1
-	# Refresh a running daemon without starting a stopped one or changing boot policy.
-	systemctl try-restart "$SERVICE"
+	apply_once install || return 0
 }
 
 manage() {
 	if [ "$1" = apply ]; then
 		# A package operation or a previous poll is still running.
 		flock -n -E 75 9 || { [ "$?" -eq 75 ]; return; }
-		apply_once
+		apply_once apply
 		return
 	fi
 	flock -w 60 9 || return 1
@@ -191,8 +215,7 @@ manage() {
 	if [ "$1" = remove ]; then
 		remove_runtime
 	else
-		do_install || return 1
-		apply_once || return 0
+		do_install
 	fi
 }
 

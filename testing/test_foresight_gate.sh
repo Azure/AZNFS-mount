@@ -28,13 +28,25 @@ if [[ $1 == "${fail:-}" ]]; then echo "failed $1" >&2; exit 1; fi
 case "$1" in
     enable) touch "$root/boot" ;;
     disable) rm -f "$root/boot" ;;
-    start) touch "$root/running" ;;
+    start) echo 100 > "$root/running" ;;
     stop) rm -f "$root/running" ;;
     is-active) [[ -e $root/running ]] ;;
+    show) if [[ -e $root/running ]]; then cat "$root/running"; else echo 0; fi ;;
+esac
+SH
+cat > "$root/bin/sleep" <<'SH'
+#!/bin/bash
+case ${startup:-} in
+    exit) rm -f "$root/running" ;;
+    restart) echo 101 > "$root/running" ;;
 esac
 SH
 cat > "$lib/nfs-foresight" <<'SH'
 #!/bin/bash
+if [[ ${1:-} == --status ]]; then
+    if [[ -z ${startup:-} ]]; then echo 'live: ready=1 mode=observe'; fi
+    exit 0
+fi
 printf '%s\n' "${0##*/}" "$@"
 SH
 cp "$lib/nfs-foresight" "$lib/nfs-foresight-legacy"
@@ -88,6 +100,31 @@ request ACTIVE; poll; stopped
 echo 'PASS: one-shot modes, invalid input, manual overrides and upgrade'
 
 request STOPPED; poll
+request OBSERVER
+if startup='exit' poll; then exit 1; fi
+[[ ! -e $root/running ]]
+if startup='restart' poll; then exit 1; fi
+startup=idle poll; running 0
+poll; [[ ! -s $root/calls ]]
+rm "$root/boot"
+request ACTIVE
+if fail=enable poll; then exit 1; fi
+[[ ! -e $root/boot && -e $root/running && $(cat "$config/enabled") == 0 ]]
+poll; running 1
+request STOPPED
+: > "$root/calls"
+"$gate" install 2> "$root/log"
+stopped
+if grep -q '^try-restart ' "$root/calls"; then exit 1; fi
+# An already applied STOPPED must not suppress refresh of a manually started daemon.
+touch "$root/running"
+: > "$root/calls"
+"$gate" install
+grep -q '^try-restart ' "$root/calls"
+[[ -e $root/running ]]
+rm "$root/running"
+echo 'PASS: delayed startup failure, idle recovery, failed enable and pending stop on upgrade'
+
 for action in enable start is-active; do
     request ACTIVE
     if fail=$action poll; then exit 1; fi
