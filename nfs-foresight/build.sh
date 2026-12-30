@@ -24,17 +24,27 @@ build_foresight()
 	# Ubuntu's bpftool wrapper may not match the runner's kernel.
 	local bpftool=bpftool
 	if ! bpftool version >/dev/null 2>&1; then
-		local tools=(/usr/lib/linux-tools/*/bpftool)
-		if [ -x "${tools[0]}" ]; then
-			bpftool=${tools[0]}
+		# An older bpftool cannot read a newer kernel's BTF, so take the newest.
+		local newest
+		newest=$(printf '%s\n' /usr/lib/linux-tools/*/bpftool | sort -V | tail -n1)
+		if [ -x "$newest" ]; then
+			bpftool=$newest
 		fi
 	fi
 
 	# Fully static: one binary serves every distro, whatever its glibc.
-	if git -C "$SOURCE_DIR" submodule update --init --recursive nfs-foresight/extern/nfs-foresight &&
+	local ldlibs="-static -lelf -lz -lzstd"
+	if [ "${BUILD_MACHINE:-}" == azurelinux ]; then
+		# It has no static libbpf or libzstd. Link dynamically, like aznfsclient.
+		ldlibs="-lelf -lz"
+	fi
+
+	# Older libbpf builds a daemon that cannot read the BTF of kernels built with ENUM64.
+	if pkg-config --print-errors --atleast-version=1.0 libbpf &&
+		git -C "$SOURCE_DIR" submodule update --init --recursive nfs-foresight/extern/nfs-foresight &&
 		make -C "$FORESIGHT_SRC" clean foresight legacy ARCH=x86 VERSION="$RELEASE_NUMBER" BPFTOOL="$bpftool" \
 		LIBBPF_A="$(clang -print-file-name=libbpf.a)" \
-		LIBBPF_LDLIBS="-static -lelf -lz -lzstd"; then
+		LIBBPF_LDLIBS="$ldlibs"; then
 		FORESIGHT_STAGED=1
 	elif [ "${REQUIRE_FORESIGHT:-0}" == 1 ]; then
 		echo "nfs-foresight: ERROR: required release payload could not be fetched or built" >&2

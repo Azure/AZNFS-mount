@@ -304,6 +304,8 @@ if [ ! -f "$CONFIG_FILE" ]; then
         echo "#AZNFS_LOGDIR=/var/log/aznfs" >> "$CONFIG_FILE"
         echo "# Size at which those log files are rotated (7 copies kept), a number followed by k, M or G." >> "$CONFIG_FILE"
         echo "#AZNFS_LOGROTATE_SIZE=20M" >> "$CONFIG_FILE"
+        echo "# NFS Foresight: ACTIVE (prewarm), OBSERVER (detect only) or STOPPED. Applied once per change." >> "$CONFIG_FILE"
+        echo "#nfs-foresight_mode=ACTIVE" >> "$CONFIG_FILE"
 
         # Set the permissions for the config file.
         chmod 0644 "$CONFIG_FILE"
@@ -414,6 +416,11 @@ elif [ ! -e /usr/libexec/nfs-foresight/foresight-gate.sh ]; then
 	   [ ! -L "$unit" ] && grep -qxF '# Installed by the aznfs package' "$unit" &&
 	   [ ! -e "/etc/systemd/system/$service" ] && [ ! -L "/etc/systemd/system/$service" ] &&
 	   [ ! -e "/run/systemd/system/$service" ] && [ ! -L "/run/systemd/system/$service" ]; then
+		# As in the gate: a later upgrade puts the service back as it was.
+		state=
+		! systemctl is-enabled --quiet "$service" || state=enable
+		! systemctl is-active --quiet "$service" || state="$state start"
+		echo "$state" > /opt/microsoft/aznfs/data/nfs-foresight.restore
 		systemctl disable --now "$service" &&
 			rm -f /usr/sbin/nfs-foresight "$unit" &&
 			systemctl daemon-reload || echo "WARNING: nfs-foresight cleanup failed" >&2

@@ -49,7 +49,7 @@ stages:
             displayName: "Install patchelf"
           
           - script: |
-              sudo apt-get install -y clang libbpf-dev libelf-dev zlib1g-dev libzstd-dev linux-tools-generic
+              sudo apt-get install -y clang libbpf-dev libelf-dev zlib1g-dev libzstd-dev linux-tools-azure
             displayName: "Install nfs-foresight build dependencies"
 
           - script: |
@@ -104,7 +104,8 @@ stages:
                 zlib zlib-devel libuuid-devel nfs-utils \
                 libyaml-devel spdlog-devel nlohmann-json-devel cmake make \
                 pkgconf pkgconf-m4 pkgconf-pkg-config ninja-build binutils \
-                kernel-headers kernel-devel autoconf automake libtool jemalloc-devel fuse3-devel
+                kernel-headers kernel-devel autoconf automake libtool jemalloc-devel fuse3-devel \
+                clang bpftool libbpf-devel elfutils-libelf-devel
             displayName: "Install prerequisites on Azure Linux"
           
           - script: |

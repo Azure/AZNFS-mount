@@ -444,5 +444,9 @@ fi
 
 while :; do
     sleep $MONITOR_INTERVAL_SECS
+    # A service stop can take seconds. Never hold up mount processing for it.
+    if [ -x /usr/libexec/nfs-foresight/foresight-gate.sh ]; then
+        /usr/libexec/nfs-foresight/foresight-gate.sh apply &
+    fi
     process_nfsv3_mounts
 done

@@ -80,9 +80,39 @@ AZNFS is supported on following Linux distros:
 
 ## Optional NFS Foresight
 
-NFS Foresight is **disabled by default**. Use `sudo systemctl start nfs-foresight`
-to start it and `sudo nfs-foresight --status` to check its status. Use `systemctl`
-to manage startup at boot. The AZNFS watchdog does not manage Foresight.
+NFS Foresight is **disabled by default**. To opt in without prewarming, add this
+line to `/opt/microsoft/aznfs/data/config`:
+
+```ini
+nfs-foresight_mode=OBSERVER
+```
+
+| Mode | Service now and at boot | Prewarming |
+| --- | --- | --- |
+| `OBSERVER` | Start and enable | Off; detect and log only |
+| `ACTIVE` | Start and enable | On, subject to Foresight's mount filters and thresholds |
+| `STOPPED` | Stop and disable | Off |
+
+`aznfswatchdog` checks the setting about every five seconds. Installation and
+upgrades also check it. The last uncommented assignment wins; values are
+case-insensitive. Missing, empty or invalid values leave the service alone.
+**Use `STOPPED` to turn it off**; deleting the line does not stop it.
+
+Each mode change is applied once. AZNFS never rewrites the setting or undoes
+later manual changes to `systemctl` or `/etc/nfs-foresight/enabled`. To reapply
+the same mode, switch to another mode first and let it take effect. Failed
+commands are retried while requested. On startup AZNFS checks for a live
+Foresight policy. If none is visible (for example, no matching NFS mount), it
+checks that the same process stays active for five seconds instead. After
+that initial check, systemd handles failures. Standalone installations, masked units
+and replacement units are left alone. On an unsupported kernel, a start request
+enables the service for a compatible boot without trying to run it now.
+
+The setting is a request, not a status indicator. Check the service and live
+policy with `systemctl status nfs-foresight` and `sudo nfs-foresight --status`.
+Check `journalctl -u aznfswatchdog` for requests that could not be applied.
+By default Foresight monitors all NFS mounts. Configure mount filters and
+thresholds in `/etc/nfs-foresight/foresight.conf`.
 
 Official releases and prereleases require Foresight in x86-64 DEBs and standard,
 SUSE and Azure Linux RPMs. ARM64 and custom stunnel packages omit the daemon.
@@ -93,8 +123,10 @@ The launcher selects the executable for the running kernel each time it starts.
 It requires kernel BTF and either Linux 5.12 or newer, or a 4.18 kernel with the
 legacy executable included in the generic RPM. Removing AZNFS or downgrading to a
 version without Foresight removes the bundled runtime but keeps `/etc/nfs-foresight/`.
+The next version with Foresight then puts the service back as it was.
 If Foresight fails to stop during uninstall, resolve the service error and retry
 the uninstall. The package keeps the launcher and service unit in place for that retry.
+`dpkg` continues a downgrade even if the service cannot be stopped, so stop it first.
 
 ## Usage Instructions
 
