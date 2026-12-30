@@ -27,6 +27,12 @@ if [ "$1" == 'remove' -o "$1" == 'purge' ]; then
 	fi
 fi
 
+# dpkg also calls prerm upgrade for downgrades. The older package may lack the gate.
+if [ "$1" = remove ] || [ "$1" = purge ] ||
+   { [ "$1" = upgrade ] && dpkg --compare-versions "$2" lt "$(dpkg-query -W -f='${Version}' aznfs)"; }; then
+	/usr/libexec/nfs-foresight/foresight-gate.sh remove
+fi
+
 flag_file="/tmp/.update_in_progress_from_watchdog.flag"
 
 if [ -f "$flag_file" ]; then

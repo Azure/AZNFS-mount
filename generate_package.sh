@@ -20,6 +20,9 @@ else
 	exit 1
 fi
 
+# shellcheck source=nfs-foresight/build.sh
+source "${SOURCE_DIR}/nfs-foresight/build.sh"
+
 generate_rpm_package()
 {
 	rpm_dir=$1
@@ -77,6 +80,9 @@ generate_rpm_package()
 		cp -avfH ${libs_dir}/* ${rpm_libs_dir}
 	fi
 
+	# nfs-foresight gate, plus the payload when it was built.
+	stage_foresight "${STG_DIR}/${rpm_dir}/tmp${rpm_buildroot_dir}/${rpm_pkg_dir}" "$rpm_dir"
+
 	# Create the archive for the package.
 	tar -cvzf ${STG_DIR}/${rpm_pkg_dir}.tar.gz -C ${STG_DIR}/${rpm_dir}/tmp root
 
@@ -117,6 +123,7 @@ generate_rpm_package()
 
 	# Create the rpm package.
 	rpmbuild --define "custom_stunnel $custom_stunnel_required" --define "azurelinux_build $azurelinux_build_required" --define "_topdir ${STG_DIR}/${rpm_dir}${rpmbuild_dir}" -v -bb ${STG_DIR}/${rpm_dir}/tmp/aznfs.spec
+	verify_foresight_package "${STG_DIR}/${rpm_dir}${rpmbuild_dir}/RPMS/${arch}/${rpm_pkg_dir}.rpm" "$rpm_dir"
 
 	# Remove the temporary files.
 	rm ${STG_DIR}/${rpm_pkg_dir}.tar.gz
@@ -138,7 +145,7 @@ sed -i -e "s/RELEASE_NUMBER=x.y.z/RELEASE_NUMBER=${RELEASE_NUMBER}/g" ${SOURCE_D
 pushd ${SOURCE_DIR}/turbonfs
 export VCPKG_ROOT=${SOURCE_DIR}/turbonfs/extern/vcpkg
 # We need to update the submodules before calling cmake as toolchain build expects it.
-git submodule update --recursive --init
+git submodule update --recursive --init .
 mkdir -p build && cd build
 
 if [ "${BUILD_TYPE}" == "Debug" ]; then
@@ -171,6 +178,8 @@ cmake -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
       -DCMAKE_TOOLCHAIN_FILE=${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake ..
 make
 popd
+
+build_foresight
 
 if [ "$BUILD_MACHINE" != "azurelinux" ]; then
 	#########################
@@ -244,8 +253,12 @@ if [ "$BUILD_MACHINE" != "azurelinux" ]; then
 
 	patchelf --set-interpreter ${opt_dir}/libs/${ld_linux_name} ${aznfsclient}
 
+	# nfs-foresight gate, plus the payload when it was built.
+	stage_foresight "${STG_DIR}/deb/${pkg_dir}"
+
 	# Create the deb package.
 	dpkg-deb -Zgzip --root-owner-group --build $STG_DIR/deb/$pkg_dir
+	verify_foresight_package "${STG_DIR}/deb/${pkg_dir}.deb" deb
 
 	#########################
 	# Generate .rpm package #

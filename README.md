@@ -78,6 +78,24 @@ AZNFS is supported on following Linux distros:
 > `AZNFS_NONINTERACTIVE_INSTALL=1` and `DEBIAN_FRONTEND=noninteractive` no longer enable auto-update. To opt in, set
 > `AUTO_UPDATE_AZNFS=true` in `/opt/microsoft/aznfs/data/config`.
 
+## Optional NFS Foresight
+
+NFS Foresight is **disabled by default**. Use `sudo systemctl start nfs-foresight`
+to start it and `sudo nfs-foresight --status` to check its status. Use `systemctl`
+to manage startup at boot. The AZNFS watchdog does not manage Foresight.
+
+Official releases and prereleases require Foresight in x86-64 DEBs and standard,
+SUSE and Azure Linux RPMs. ARM64 and custom stunnel packages omit the daemon.
+Local builds may skip Foresight if it cannot be built. Set `REQUIRE_FORESIGHT=1`
+to enforce the same build and package checks as release jobs.
+
+The launcher selects the executable for the running kernel each time it starts.
+It requires kernel BTF and either Linux 5.12 or newer, or a 4.18 kernel with the
+legacy executable included in the generic RPM. Removing AZNFS or downgrading to a
+version without Foresight removes the bundled runtime but keeps `/etc/nfs-foresight/`.
+If Foresight fails to stop during uninstall, resolve the service error and retry
+the uninstall. The package keeps the launcher and service unit in place for that retry.
+
 ## Usage Instructions
 
 ### NFSv3
